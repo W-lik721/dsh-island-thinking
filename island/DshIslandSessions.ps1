@@ -327,6 +327,12 @@ function Read-IslandSessionSummaryRows([string]$path) {
   }
 }
 
+function Get-IslandSessionSummaryCached($cached) {
+  if ($null -eq $cached) { return $null }
+  $cached.Active = (Test-IslandSessionActive $cached.TurnWork $cached.OpenStep $cached.MtimeUtc)
+  return $cached
+}
+
 function Read-IslandSessionSummary([string]$path) {
   try {
     $fi = [IO.FileInfo]::new($path)
@@ -336,13 +342,12 @@ function Read-IslandSessionSummary([string]$path) {
   $cached = $script:IslandSessionCache[$path]
   if ($null -ne $cached -and $cached.MtimeTicks -eq $mtTicks) {
     # 文件没变时仍要按当前时间重算 Active，否则缓存会把 openStep 的活动状态永久冻结。
-    $cached.Active = (Test-IslandSessionActive $cached.TurnWork $cached.OpenStep $cached.MtimeUtc)
-    return $cached
+    return (Get-IslandSessionSummaryCached $cached)
   }
   try {
     $rows = Read-IslandSessionSummaryRows $path
-    if ($null -eq $rows) { return $cached }
-  } catch { return $cached }
+    if ($null -eq $rows) { return (Get-IslandSessionSummaryCached $cached) }
+  } catch { return (Get-IslandSessionSummaryCached $cached) }
   $id = Get-IslandSessionId $path
   $title = ''
   $lastPromptAt = 0.0
@@ -388,7 +393,10 @@ function Read-IslandWorkspaceScope {
     Archived = @{}
   }
   try {
-    if (-not $script:IslandWorkspaceFile -or -not (Test-Path -LiteralPath $script:IslandWorkspaceFile)) { return $result }
+    if (-not $script:IslandWorkspaceFile -or -not (Test-Path -LiteralPath $script:IslandWorkspaceFile)) {
+      if ($null -ne $script:IslandWorkspaceCache) { return $script:IslandWorkspaceCache }
+      return $result
+    }
     $fi = [IO.FileInfo]::new($script:IslandWorkspaceFile)
     $ticks = $fi.LastWriteTimeUtc.Ticks
     if ($null -ne $script:IslandWorkspaceCache -and $script:IslandWorkspaceCacheTicks -eq $ticks) { return $script:IslandWorkspaceCache }
@@ -428,7 +436,9 @@ function Read-IslandWorkspaceScope {
     }
     $script:IslandWorkspaceCache = $result
     $script:IslandWorkspaceCacheTicks = $ticks
-  } catch { }
+  } catch {
+    if ($null -ne $script:IslandWorkspaceCache) { return $script:IslandWorkspaceCache }
+  }
   return $result
 }
 
@@ -534,7 +544,7 @@ function Get-IslandSessionView([string]$SelectedId) {
   $items = @($top | ForEach-Object {
     [pscustomobject]@{
       id = $_.Id; title = $_.Title; active = $_.Active; paused = $_.Paused;
-      selected = ($_.Id -eq $SelectedId); ageSeconds = [int](([DateTime]::UtcNow - $_.MtimeUtc).TotalSeconds)
+      selected = ($_.Id -eq $SelectedId)
     }
   })
   return [pscustomobject]@{ Count = $list.Count; ActiveCount = $activeCount; Items = $items }

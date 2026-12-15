@@ -25,10 +25,10 @@
 - **固定位置**：始终停在屏幕顶部水平中央（工作区顶边 +10 DIP），不读取 `pos.json` 的历史位置，也不允许拖动改位；缩放默认 1.0，整体比旧版 1.15 略小。
 - 背景 `#FF0B0B0F` 不透明，1px 半透明描边，圆角 20；固定顶部中央、缩放默认 1.0（市场设置里的 scale 会被压到不超过 1.0）；优先读取包内 `island/dsh-island.settings.json`，不存在时尝试 `D:/dsh-data/dsh-island/settings.json`，均缺失则用默认值，不依赖插件市场目录。
 
-## 设置面板与两个开关（v15）
+## 设置面板与三个开关（v15）
 - DSH 设置页的插件详情里新增「灵动岛 · 思考」设置卡（bundle `dsh-island-thinking`，设置卡注册在 `plugins.bundle.config` 插槽，key 为 `dsh-island-thinking`）。
-- 两个开关：**启用灵动岛**（关闭后立即结束灵动岛进程并记住；开启后重新拉起）、**仅在 DSH 处于后台时显示**（开启时 DSH 窗口可见且未被遮挡即视为前台，自动把窗口移到屏幕外；最小化、被其他窗口覆盖或切到其他应用时再恢复；关闭时始终可见）。新安装默认：启用=开，仅在后台显示=开。
-- 设置持久化在 `%APPDATA%\DshIsland\settings.json`：`{"enabled":true,"backgroundOnly":true}`；插件控制服务 `http://127.0.0.1:47913` 只监听回环，提供 `/state`、`/settings`、`/start`、`/stop`。
+- 三个开关：**启用灵动岛**（关闭后立即结束灵动岛进程并记住；开启后重新拉起）、**仅在 DSH 处于后台时显示**（开启时 DSH 窗口可见且未被遮挡即视为前台，自动把窗口移到屏幕外；最小化、被其他窗口覆盖或切到其他应用时再恢复；关闭时始终可见）、**透明模式**（开启时背景半透明；切换后临时显示 5 秒）。新安装默认：启用=开，仅在后台显示=开，透明模式=开。
+- 设置持久化在 `%APPDATA%\DshIsland\settings.json`：`{"enabled":true,"backgroundOnly":true,"transparent":true}`；插件控制服务 `http://127.0.0.1:47913` 只监听回环，提供 `/state`、`/settings`、`/start`、`/stop`。
 - 2026-12-13 实测：`backgroundOnly=true` 时 DSH 前台灵动岛窗口矩形 `top=-32768`（移出屏幕）；切到「设置」窗口 2.2s 后恢复为 `top=18`；切回 DSH 后再次 `top=-32768`。总开关关闭后实际岛进程计数 0，开启后恢复为 1。
 ## 暂停 / 继续
 点 `⏸ 暂停` 时，脚本用 UI Automation 在 DSH 窗口里查找任务条上的同名按钮并 Invoke（后台调用，不靠猜坐标）。暂停后按钮变为 `▶ 继续`，再点会查找「继续 / 恢复」并 Invoke。
@@ -36,8 +36,8 @@
 实测（2026-12-13）：点灵动岛的暂停后，任务卡立即进入 hold（宿主提示 paused by the user），在面板点继续后恢复；projcache 里 `deepPtcTask.resumed` 记录了 `via=panel` 的序号，随后 `paused=False`。
 
 ## 多会话同时运行（v22，A 方案）
-- 灵动岛仍然是**单窗口**，但会扫描 `session_projcache/sessions` 下最近的 `session-*.json`，维护会话注册表：标题、活跃/暂停状态、最后提示时间与文件 mtime；每 3 秒刷新一次目录，当前文件仍由 FileSystemWatcher 快速刷新。
-- 注册表按 `workspace.json` 的 `global.defaultWorkspaceId` 取当前默认工作区，只保留其 `sessionIds` 且不在 `global.archivedSessionIds` 的会话；工作区索引缺失时回退为全量列表。
+- 灵动岛仍然是**单窗口**，但会扫描 `session_projcache/sessions` 下最近的 `session-*.json`，维护会话注册表：标题、活跃/暂停状态、最后提示时间与文件 mtime；每 5 秒刷新一次注册表目录，当前文件仍由 FileSystemWatcher 快速刷新。
+- 注册表按 `workspace.json` 的 `global.defaultWorkspaceId` 取当前默认工作区，只保留其 `sessionIds` 且不在 `global.archivedSessionIds` 的会话；工作区索引从未成功读取时回退为全量列表，读取失败时保留上一次有效范围。
 - 选择策略：**固定会话优先**；否则当前会话仍活跃且 15 秒内有更新就保持；当前会话空闲后切到 `lastPromptAt` 最新的活跃会话；没有活跃会话时选最新空闲会话。这样多个会话同时写投影时不会来回跳。
 - 紧凑态右侧在多于一个会话时显示 **+N 活跃会话** 徽标；悬停展开后多出一块会话列表，每行带状态点、标题、任务进度和年龄，点击某行即固定该会话；列表底部「跟随最新」恢复自动模式。
 - 固定/自动模式持久化在 `%APPDATA%/DshIsland/sessions.json`：`{"v":1,"mode":"auto|pinned","pinnedId":"..."}`；固定会话文件消失时自动回退自动模式。
@@ -67,7 +67,7 @@
 
 ## 性能（v12）
 - 主刷新间隔 2000ms 兜底；`FileSystemWatcher` 监听会话投影文件，事件到达后直接 `Dispatcher.BeginInvoke(Update-Island)`，同刻旁白延迟实测约 78–85ms。待机时停止监听，避免空转。
-- 快照按文件 mtime 缓存；每 8 个 tick 才扫描目录查找最新会话；暂停探测每 8 个 tick 做一次 UI Automation，待机时完全跳过。
+- 快照按文件 mtime 缓存；会话注册表每 5 秒扫描一次目录，`Select-IslandSession`/`Find-NewestCache` 每 tick 使用注册表缓存；暂停探测每 8 个 tick 做一次 UI Automation，待机时完全跳过；市场设置每 8 个 tick 读一次。
 - UI 更新按内容签名分层：内容不变时只更新时钟/日期文本；计划清单与最近动态只在 `listSig` 变化时重建；画刷统一缓存，不再每次创建 `BrushConverter`。
 - 去掉每个 tick 的强制重新居中，只在窗口尺寸变化和状态切换后居中；窗口关闭时停止 timer 与文件监听。
 - 实测（16 逻辑核，6s 预热 + 10s 采样）：空闲 0.205% 全核（单核 3.281%），约 226MB、917 handles；忙碌 0.312% 全核（单核 5.0%），约 230MB、922 handles。旧版本原脚本（3s 预热 + 8s 采样）约空闲 0.84%、忙碌 2.03%；WPF 无 timer 基础约 5.47% 单核。

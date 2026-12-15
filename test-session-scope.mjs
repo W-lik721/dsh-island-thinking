@@ -24,8 +24,11 @@ const session = (title, snapshot) => ({
   },
 });
 
+const activeSession = session('C盘清理与整理', '');
+activeSession.record.rows.thinkingLog = { val: { turnWork: true, idle: false } };
+activeSession.record.rows.sessionStats = { val: { openStep: { step: 1 } } };
 const files = [
-  ['session-aaaa1111-1111-1111-1111-111111111111.json', session('C盘清理与整理', '')],
+  ['session-aaaa1111-1111-1111-1111-111111111111.json', activeSession],
   ['session-bbbb2222-2222-2222-2222-222222222222.json', session('', '旧标题回退')],
   ['session-cccc3333-3333-3333-3333-333333333333.json', session('已归档会话', '')],
 ];
@@ -64,9 +67,25 @@ const harness = [
   `$script:IslandSelectionFile = ${psQuote(path.join(stateDir, 'sessions.json'))}`,
   '$script:IslandSessionCache = @{}',
   `. ${psQuote(path.join(source, 'island', 'DshIslandSessions.ps1'))}`,
+  "$stalePath = Join-Path $script:CacheDir 'session-aaaa1111-1111-1111-1111-111111111111.json'",
+  "$staleFirst = Read-IslandSessionSummary $stalePath",
+  "$staleActiveBefore = [bool]$staleFirst.Active",
+  "$script:IslandSessionCache[$stalePath].MtimeUtc = [DateTime]::UtcNow.AddSeconds(-1801)",
+  "$scopeBefore = Read-IslandWorkspaceScope",
+  "Set-Content -LiteralPath $stalePath -Value '{bad json' -Encoding UTF8 -NoNewline",
+  "(Get-Item -LiteralPath $stalePath).LastWriteTimeUtc = [DateTime]::UtcNow.AddSeconds(2)",
+  "$staleSecond = Read-IslandSessionSummary $stalePath",
+  "$staleActiveAfter = [bool]$staleSecond.Active",
+  "Set-Content -LiteralPath $script:IslandWorkspaceFile -Value '{bad json' -Encoding UTF8 -NoNewline",
+  "(Get-Item -LiteralPath $script:IslandWorkspaceFile).LastWriteTimeUtc = [DateTime]::UtcNow.AddSeconds(2)",
+  "$scopeAfter = Read-IslandWorkspaceScope",
   '$list = @(Get-IslandSessionRegistry -Force)',
   '$view = Get-IslandSessionView $null',
   '$o = [pscustomobject]@{ count = @($list).Count; ids = @($list | ForEach-Object { $_.Id }); titles = @($list | ForEach-Object { $_.Title }); viewCount = $view.Count; viewItems = @($view.Items | ForEach-Object { [pscustomobject]@{ id = $_.id; title = $_.title } }) }',
+  '$o | Add-Member -NotePropertyName staleActiveBefore -NotePropertyValue $staleActiveBefore',
+  '$o | Add-Member -NotePropertyName staleActiveAfter -NotePropertyValue $staleActiveAfter',
+  '$o | Add-Member -NotePropertyName workspaceBeforeHas -NotePropertyValue ([bool]$scopeBefore.HasWorkspace)',
+  '$o | Add-Member -NotePropertyName workspaceAfterHas -NotePropertyValue ([bool]$scopeAfter.HasWorkspace)',
   '$o | ConvertTo-Json -Depth 8',
 ].join('\n');
 const harnessFile = path.join(root, 'run-scope.ps1');
@@ -85,6 +104,8 @@ try {
   checks.liveTitle = result.titles.includes('C盘清理与整理');
   checks.snapshotFallback = result.titles.includes('旧标题回退');
   checks.viewAtMostSix = result.viewCount === 2;
+  checks.staleActiveRecovered = result.staleActiveBefore === true && result.staleActiveAfter === false;
+  checks.workspaceRetainedOnFailure = result.workspaceBeforeHas === true && result.workspaceAfterHas === true;
   checks.all = Object.values(checks).every(Boolean);
 } catch (error) {
   checks.error = String(error?.stack || error);

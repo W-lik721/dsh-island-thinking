@@ -18,6 +18,8 @@
     "icon.svg",
     "island/DshIsland.ps1",
     "island/DshIslandSessions.ps1",
+    "island/start.vbs",
+    "island/stop.cmd",
     "island/deepseek.svg",
     "thinking/thoughts.json",
     "thinking/lib/projection.mjs",
