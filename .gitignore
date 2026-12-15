@@ -1,0 +1,21 @@
+# Dependencies
+node_modules/
+
+# Local runtime state
+thinking/tools/pending.json
+thinking/tools/summaries.json
+*.log
+*.tmp
+
+# Evidence screenshots (kept locally, not published)
+docs/**/*.png
+docs/**/*.jpg
+docs/**/*.jpeg
+docs/evidence/
+docs/evidence-*/
+
+# OS/editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

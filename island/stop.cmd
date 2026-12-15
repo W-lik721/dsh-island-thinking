@@ -1,0 +1,2 @@
+@echo off
+pwsh -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='pwsh.exe'\" | Where-Object { $_.CommandLine -like '*DshIsland.ps1*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"

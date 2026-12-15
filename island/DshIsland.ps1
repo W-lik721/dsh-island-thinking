@@ -1,0 +1,1369 @@
+#Requires -Version 7
+param([switch]$Smoke, [switch]$UiSmoke)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+
+$DshHome = if ($env:DSH_HOME) { $env:DSH_HOME } else { 'D:/dsh-data' }
+$script:DshHome = $DshHome
+$CacheDir = if ($env:DSH_ISLAND_CACHE) { $env:DSH_ISLAND_CACHE } else { Join-Path $DshHome 'storages/session_projcache/sessions' }
+$WorkspaceFile = if ($env:DSH_ISLAND_WORKSPACE_FILE) { $env:DSH_ISLAND_WORKSPACE_FILE } else { Join-Path $DshHome 'storages/workspace.json' }
+$script:IslandWorkspaceFile = $WorkspaceFile
+$StateDir = if ($env:DSH_ISLAND_STATE_DIR) { $env:DSH_ISLAND_STATE_DIR } else { Join-Path $env:APPDATA 'DshIsland' }
+if (-not (Test-Path $StateDir)) { New-Item -ItemType Directory -Path $StateDir -Force | Out-Null }
+$SettingsFile = Join-Path $StateDir 'settings.json'
+$MarketSettings = if ($env:DSH_ISLAND_MARKET_SETTINGS) { $env:DSH_ISLAND_MARKET_SETTINGS } else { Join-Path $PSScriptRoot 'dsh-island.settings.json' }
+$LegacyMarketSettings = 'D:/dsh-data/dsh-island/settings.json'
+$script:CacheDir = $CacheDir
+$script:IslandSelectionFile = Join-Path $StateDir 'sessions.json'
+. (Join-Path $PSScriptRoot 'DshIslandSessions.ps1')
+
+$script:lastSettingsMtime = [long]0
+$script:lastGoodSettings = [pscustomobject]@{ enabled = $true; backgroundOnly = $true; transparent = $true; mtime = [long]0 }
+function Read-IslandSettings {
+  $res = [pscustomobject]@{ enabled = $script:lastGoodSettings.enabled; backgroundOnly = $script:lastGoodSettings.backgroundOnly; transparent = $script:lastGoodSettings.transparent; mtime = $script:lastGoodSettings.mtime }
+  try {
+    if (Test-Path -LiteralPath $SettingsFile) {
+      $mtime = [long](Get-Item -LiteralPath $SettingsFile).LastWriteTimeUtc.Ticks
+      if ($mtime -eq $script:lastSettingsMtime) { return $res }
+      $o = Get-Content -LiteralPath $SettingsFile -Raw -Encoding UTF8 | ConvertFrom-Json
+      $res.mtime = $mtime
+      $p = $o.PSObject.Properties['enabled']
+      if ($p -and $null -ne $p.Value) { $res.enabled = [bool]$p.Value }
+      $q = $o.PSObject.Properties['backgroundOnly']
+      if ($q -and $null -ne $q.Value) { $res.backgroundOnly = [bool]$q.Value }
+      $r = $o.PSObject.Properties['transparent']
+      if ($r -and $null -ne $r.Value) { $res.transparent = [bool]$r.Value }
+      $script:lastSettingsMtime = $mtime
+      $script:lastGoodSettings = $res
+    }
+  } catch { return $script:lastGoodSettings }
+  return $res
+}
+if (-not (Test-Path -LiteralPath $SettingsFile)) {
+  try { (@{ enabled = $true; backgroundOnly = $true; transparent = $true } | ConvertTo-Json) | Set-Content -LiteralPath $SettingsFile -Encoding UTF8 } catch { }
+}
+$script:islandSettings = Read-IslandSettings
+$script:islandHidden = $false
+$script:previewUntil = [long]0
+$script:prevTaskActive = $false
+$script:prevTaskDone = 0
+$script:prevTaskTotal = 0
+$script:prevTaskSessionId = ''
+$script:completionUntil = [long]0
+$script:hiddenLeft = $null
+$script:hiddenTop = $null
+function Write-IslandDebug([string]$msg) {
+  if ($env:DSH_ISLAND_DEBUG -ne '1') { return }
+  try {
+    $log = Join-Path $StateDir 'island-debug.log'
+    $fi = Get-Item -LiteralPath $log -ErrorAction SilentlyContinue
+    if ($fi -and $fi.Length -gt 524288) { Move-Item -LiteralPath $log -Destination ($log + '.1') -Force }
+    Add-Content -LiteralPath $log -Value ((Get-Date).ToString('HH:mm:ss.fff') + ' ' + $msg) -Encoding UTF8
+  } catch { }
+}
+if (-not $Smoke -and -not $UiSmoke -and -not $script:islandSettings.enabled) { exit }
+
+$mutexName = if ($env:DSH_ISLAND_MUTEX) { $env:DSH_ISLAND_MUTEX } else { 'DshIslandSingleton' }
+$mutex = New-Object System.Threading.Mutex($false, $mutexName)
+if (-not $Smoke -and -not $UiSmoke -and -not $mutex.WaitOne(0)) { exit }
+
+$w32 = @'
+using System;
+using System.IO;
+using System.Text;
+using System.Runtime.InteropServices;
+using System.Windows.Threading;
+public class W32 {
+ public delegate bool EnumProc(IntPtr h, IntPtr p);
+ [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc f, IntPtr p);
+ [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+ [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+ [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+ [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+ [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+ [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
+ [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+ [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
+ [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+ [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+ [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
+ [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint flags);
+ [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint processId);
+ [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+ [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+ [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, UIntPtr e);
+ [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
+ [DllImport("user32.dll", SetLastError = true)] public static extern int GetWindowLong(IntPtr h, int n);
+ [DllImport("user32.dll", SetLastError = true)] public static extern int SetWindowLong(IntPtr h, int n, int v);
+ [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
+ [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
+ [DllImport("kernel32.dll")] public static extern void Sleep(uint ms);
+ public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+ public struct POINT { public int X; public int Y; }
+ public const int GWL_EXSTYLE = -20;
+ public const int WS_EX_TOOLWINDOW = 0x80;
+ public const int WS_EX_APPWINDOW = 0x40000;
+ public static bool MakeToolWindow(IntPtr h) {
+  if (h == IntPtr.Zero) { return false; }
+  int ex = GetWindowLong(h, GWL_EXSTYLE);
+  int newEx = (ex | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW;
+  int prev = SetWindowLong(h, GWL_EXSTYLE, newEx);
+  if (prev == 0 && Marshal.GetLastWin32Error() != 0) { return false; }
+  if (!SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0020)) { return false; }
+  return true;
+}
+ public static bool IsWindowExposed(IntPtr h) {
+  try {
+   if (h == IntPtr.Zero || !IsWindow(h) || !IsWindowVisible(h) || IsIconic(h)) { return false; }
+   RECT r;
+   if (!GetWindowRect(h, out r)) { return false; }
+   int w = r.Right - r.Left;
+   int ht = r.Bottom - r.Top;
+   if (w <= 0 || ht <= 0) { return false; }
+   int[] xs = { r.Left + w / 2, r.Left + w / 4, r.Left + (w * 3) / 4 };
+   int[] ys = { r.Top + ht / 2, r.Top + ht / 4, r.Top + (ht * 3) / 4 };
+   foreach (int x in xs) {
+    foreach (int y in ys) {
+     POINT p;
+     p.X = x;
+     p.Y = y;
+     IntPtr top = WindowFromPoint(p);
+     if (top == IntPtr.Zero) { continue; }
+     if (GetAncestor(top, 2) == h) { return true; }
+    }
+   }
+   return false;
+  } catch { return false; }
+ }
+ public static string FindNewestJson(string dir) {
+  try {
+   string best = null; DateTime bt = DateTime.MinValue;
+   foreach (var f in Directory.EnumerateFiles(dir, "*.json")) {
+    var name = Path.GetFileName(f);
+    if (!name.StartsWith("session-", StringComparison.OrdinalIgnoreCase)) { continue; }
+    var t = File.GetLastWriteTimeUtc(f);
+    if (t > bt) { bt = t; best = f; }
+   }
+   if (best == null) {
+    foreach (var f in Directory.EnumerateFiles(dir, "*.json")) {
+     var t = File.GetLastWriteTimeUtc(f);
+     if (t > bt) { bt = t; best = f; }
+    }
+   }
+   return best;
+  } catch { return null; }
+ }
+ public static long GetLastWriteTicks(string path) {
+  try { return File.GetLastWriteTimeUtc(path).Ticks; } catch { return 0; }
+ }
+ public static IntPtr FindByTitle(string part) {
+  IntPtr found = IntPtr.Zero;
+  EnumWindows(delegate(IntPtr h, IntPtr p) {
+   var sb = new StringBuilder(256); GetWindowText(h, sb, 256);
+   if (IsWindowVisible(h) && sb.ToString().Contains(part)) { found = h; return false; }
+   return true;
+  }, IntPtr.Zero);
+  return found;
+ }
+ public static void Click(int x, int y) {
+  SetCursorPos(x, y);
+  Sleep(60);
+  mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
+  Sleep(40);
+  mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+ }
+}
+
+public class CacheSignal {
+ public static volatile bool Dirty = false;
+ public static volatile int Events = 0;
+ static FileSystemWatcher _w = null;
+ static Dispatcher _d = null;
+ static Action _cb = null;
+ static DispatcherTimer _debounce = null;
+ static string _target = null;
+ static bool Match(string name) { return string.IsNullOrEmpty(_target) || string.Equals(name, _target, StringComparison.OrdinalIgnoreCase); }
+ static void EnsureTimer() {
+  if (_debounce != null || _d == null) { return; }
+  _debounce = new DispatcherTimer(DispatcherPriority.Background, _d);
+  _debounce.Interval = TimeSpan.FromMilliseconds(250);
+  _debounce.Tick += delegate(object s, EventArgs e) { _debounce.Stop(); try { if (_cb != null) { _cb(); } } catch { } };
+ }
+ static void Schedule() {
+  Dirty = true; Events++;
+  if (_d == null || _cb == null) { return; }
+  EnsureTimer();
+  if (_debounce == null) { return; }
+  _debounce.Stop(); _debounce.Start();
+ }
+ static void OnFs(object s, FileSystemEventArgs e) { if (Match(e.Name)) { Schedule(); } }
+ static void OnRen(object s, RenamedEventArgs e) { if (Match(e.Name) || Match(e.OldName)) { Schedule(); } }
+ static void OnError(object s, ErrorEventArgs e) { try { var w = _w; _w = null; if (w != null) { w.EnableRaisingEvents = false; w.Dispose(); } } catch { } }
+ public static void SetTarget(string name) {
+  _target = name;
+  try { if (_w != null) { _w.Filter = string.IsNullOrEmpty(name) ? "*.json" : name; } } catch { }
+ }
+ public static bool IsRunning() { return _w != null; }
+ public static void Stop() {
+  try {
+    if (_debounce != null) { _debounce.Stop(); }
+    _debounce = null;
+    if (_w != null) { _w.EnableRaisingEvents = false; _w.Dispose(); _w = null; }
+    _d = null; _cb = null; _target = null; Dirty = false;
+  } catch { }
+ }
+ public static void Start(string dir, string target, Dispatcher d, Action cb) {
+  try {
+   _d = d; _cb = cb;
+   if (_w != null) { SetTarget(target); return; }
+   _target = target;
+   _w = new FileSystemWatcher(dir, string.IsNullOrEmpty(target) ? "*.json" : target);
+   _w.NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size;
+   _w.Changed += OnFs;
+   _w.Created += OnFs;
+   _w.Deleted += OnFs;
+   _w.Renamed += OnRen;
+   _w.Error += OnError;
+   _w.EnableRaisingEvents = true;
+  } catch { }
+ }
+}
+'@
+$wbRef = [System.Windows.Threading.Dispatcher].Assembly.Location
+$fsRef = [System.IO.FileSystemWatcher].Assembly.Location
+$compRef = [System.ComponentModel.Component].Assembly.Location
+Add-Type -TypeDefinition $w32 -ReferencedAssemblies @($wbRef, $fsRef, $compRef)
+try { [void][W32]::SetProcessDpiAwarenessContext([IntPtr](-4)) } catch { }
+
+$script:lastPath = ''
+$script:lastTicks = [long]0
+$script:lastSnap = $null
+$script:tick = 0
+$script:pausedProbe = $false
+$script:lastCompactSig = ''
+$script:lastExpandRenderedSig = ''
+$script:lastListSig = ''
+
+function Find-NewestCache {
+  return [W32]::FindNewestJson($CacheDir)
+}
+
+function Format-TokenCount([double]$n) {
+  if ($n -ge 1e9) { return (($n / 1e9).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture) + 'B') }
+  if ($n -ge 1e6) { return (($n / 1e6).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture) + 'M') }
+  if ($n -ge 1e3) { return (($n / 1e3).ToString('0', [Globalization.CultureInfo]::InvariantCulture) + 'K') }
+  return ([string][int]$n)
+}
+function Format-Wall([double]$ms) {
+  if ($ms -le 0) { return '0m' }
+  $t = [TimeSpan]::FromMilliseconds($ms)
+  if ($t.TotalHours -ge 1) { return ('{0}h{1:00}m' -f [int][math]::Floor($t.TotalHours), $t.Minutes) }
+  return ('{0}m' -f [int][math]::Max(1, [math]::Round($t.TotalMinutes)))
+}
+function Format-Elapsed([double]$ms) {
+  if ($ms -le 0) { return '0:00' }
+  $t = [TimeSpan]::FromMilliseconds($ms)
+  if ($t.TotalHours -ge 1) { return ('{0}:{1:00}:{2:00}' -f [int][math]::Floor($t.TotalHours), $t.Minutes, $t.Seconds) }
+  return ('{0}:{1:00}' -f [int]$t.TotalMinutes, $t.Seconds)
+}
+function Format-ShortModel([string]$m) {
+  if (-not $m) { return '未知' }
+  $x = $m -replace '^deepseek-', ''
+  if ($x.Length -gt 16) { $x = $x.Substring(0, 16) }
+  return $x
+}
+
+function Update-SnapshotSessionFields($snap, $selected, $path) {
+  if (-not $snap) { return }
+  if ($selected) { $snap.sessionId = [string]$selected.Id }
+  else { $snap.sessionId = Get-IslandSessionId $path }
+  $sv = Get-IslandSessionView $snap.sessionId
+  $snap.sessionCount = [int]$sv.Count
+  $snap.activeCount = [int]$sv.ActiveCount
+  $snap.sessionPinned = ($script:IslandSelectionMode -eq 'pinned')
+  $snap.sessionList = @($sv.Items)
+}
+
+function New-IslandEmptySnapshot([string]$sessionId) {
+  return [pscustomobject]@{
+    color = '#64D2FF'; state = '读取中'; narr = '读取中'; pct = ''; task = ''; ratio = 0.0
+    paused = $false; idle = $true; hasTask = $false; total = 0; done = 0; items = @(); current = ''; turnWork = $false
+    sessionTitle = ''; contextPct = 0; contextText = ''; stepNow = 0; modelShort = ''
+    sessionId = $sessionId; sessionCount = 0; activeCount = 0; sessionPinned = $false; sessionList = @()
+    turnStartedAt = 0
+    today = [pscustomobject]@{ turns = 0; toolCalls = 0; tokens = 0; wallMs = 0 }
+    recentLines = @()
+  }
+}
+
+function Get-Snapshot {
+  $script:tick++
+  try { if ([CacheSignal]::Dirty) { [CacheSignal]::Dirty = $false } } catch { }
+  $selected = Select-IslandSession
+  $path = if ($selected) { [string]$selected.Path } else { Find-NewestCache }
+  if (-not $path) { return $null }
+  $ticks = [long]([W32]::GetLastWriteTicks($path))
+  if ($script:lastPath -eq $path -and $script:lastTicks -eq $ticks -and $script:lastSnap) {
+    Update-SnapshotTimeState $script:lastSnap $selected
+    Update-SnapshotSessionFields $script:lastSnap $selected $path
+    return $script:lastSnap
+  }
+  try { $rows = Read-IslandSessionRows $path } catch { $rows = $null }
+  if ($null -eq $rows) {
+    # 解析失败时返回一个空快照，而不是复用上一轮旧数据；否则岛会一直显示过期的「思考中」。
+    $sid = if ($selected) { [string]$selected.Id } else { Get-IslandSessionId $path }
+    $empty = New-IslandEmptySnapshot $sid
+    Update-SnapshotSessionFields $empty $selected $path
+    return $empty
+  }
+  $script:lastPath = $path
+  $script:lastTicks = $ticks
+  $snap = [pscustomobject]@{
+    color = '#64D2FF'; state = '空闲'; narr = '空闲'; pct = ''; task = ''; ratio = 0.0
+    paused = $false; idle = $true; hasTask = $false; total = 0; done = 0; items = @(); current = ''; turnWork = $false
+    sessionTitle = ''; contextPct = 0; contextText = ''; stepNow = 0; modelShort = ''
+    sessionId = ''; sessionCount = 0; activeCount = 0; sessionPinned = $false; sessionList = @()
+    turnStartedAt = 0
+    today = [pscustomobject]@{ turns = 0; toolCalls = 0; tokens = 0; wallMs = 0 }
+    recentLines = @()
+  }
+  if ($rows.thinkingLog) {
+    $tl = $rows.thinkingLog.val
+    if ($tl) {
+      $cursor = [int]$tl.turnCursor
+      $turnWork = [bool]$tl.turnWork
+      $snap.turnWork = $turnWork
+      # thinkingLog.idle 在部分辅助投影/刚结束时会滞后；没有正在跑的工作也视为空闲，
+      # 这样任务结束后紧凑态能立刻回到时钟，而不是停在「待机 + 正在处理」。
+      $snap.idle = ([bool]$tl.idle) -or (-not $turnWork)
+      if ($null -ne $tl.turnStartedAt) { $snap.turnStartedAt = [double]$tl.turnStartedAt }
+      $cur = @($tl.lines | Where-Object { $_ -and (-not $_.internal) -and ([int]$_.turn -eq $cursor) })
+      $text = ''
+      if ($cur.Count -gt 0) { $text = [string]$cur[$cur.Count - 1].text }
+      if ($snap.idle) { $snap.state = '空闲'; $snap.color = '#64D2FF'; $snap.narr = '空闲' }
+      elseif ($text -match '跑代码|执行代码') { $snap.state = '执行代码中'; $snap.color = '#5E5CE6'; $snap.narr = $text }
+      elseif ($text -match '调用工具|执行工具') { $snap.state = '执行工具中'; $snap.color = '#0A84FF'; $snap.narr = $text }
+      elseif ($text) { $snap.state = '思考中'; $snap.color = '#BF5AF2'; $snap.narr = $text }
+      elseif ($turnWork) { $snap.state = '思考中'; $snap.color = '#BF5AF2'; $snap.narr = '正在思考' }
+      else { $snap.state = '空闲'; $snap.color = '#64D2FF'; $snap.narr = '空闲' }
+      $all = @($tl.lines | Where-Object { $_ -and (-not $_.internal) -and $_.text })
+      $recent = @($all | Select-Object -Last 3)
+      [array]::Reverse($recent)
+      $snap.recentLines = @($recent | ForEach-Object { [pscustomobject]@{ text = [string]$_.text } })
+    }
+  }
+  if ($rows.deepPtcTask) {
+    $dt = $rows.deepPtcTask.val
+    if ($dt) {
+      $vers = @($dt.versions)
+      if ($vers.Count -gt 0) {
+        $ver = $vers[$vers.Count - 1]
+        $items = @($ver.items | Where-Object { $_ -and ($_.section -eq 'goal' -or $_.section -eq 'acceptance') })
+        $pn = @()
+        if ($dt.progress) { $pn = @($dt.progress.PSObject.Properties.Name) }
+        $list = @()
+        $done = 0
+        $current = ''
+        foreach ($it in $items) {
+          $isDone = ($pn -contains $it.id)
+          if ($isDone) { $done++ }
+          elseif (-not $current) { $current = [string]$it.text }
+          $list += [pscustomobject]@{ id = [string]$it.id; text = [string]$it.text; done = $isDone }
+        }
+        if (-not $current -and $list.Count -gt 0) { $current = [string]$list[$list.Count - 1].text }
+        $snap.items = $list
+        $snap.total = $items.Count
+        $snap.done = $done
+        $snap.current = $current
+        $snap.paused = [bool]$dt.paused
+        if ($snap.total -gt 0) {
+          $p = [int][math]::Round($done * 100 / $snap.total)
+          $snap.pct = ('' + $p + '%')
+          $snap.ratio = $p / 100.0
+          $snap.task = ('任务 ' + $done + '/' + $snap.total)
+        }
+      }
+    }
+  }
+  $snap.hasTask = ($snap.total -gt 0) -and ((-not $snap.idle) -or $snap.paused)
+  if ($rows.sessionStats) {
+    $st = $rows.sessionStats.val
+    if ($st) {
+      if ($st.openStep -and $st.openStep.step) { $snap.stepNow = [int]$st.openStep.step }
+      elseif ($st.steps) { $snap.stepNow = [int]$st.steps }
+    }
+  }
+  if ($rows.contextPressure) {
+    $cp = $rows.contextPressure.val
+    if ($cp -and $cp.contextWindow -gt 0) {
+      $used = $cp.pressureTokens
+      if ($null -eq $used -or [double]$used -le 0) { $used = $cp.surfaceTokens }
+      $snap.contextPct = [int][math]::Round(100 * [double]$used / [double]$cp.contextWindow)
+      $snap.contextText = ((Format-TokenCount ([double]$used)) + ' / ' + (Format-TokenCount ([double]$cp.contextWindow)))
+    }
+  }
+  if ($rows.modelSelection) {
+    $ms = $rows.modelSelection.val
+    if ($ms -and $ms.lastUsed) { $snap.modelShort = Format-ShortModel ([string]$ms.lastUsed.model) }
+  }
+  if ($rows.title -and $rows.title.val) { $snap.sessionTitle = [string]$rows.title.val }
+  if (-not $snap.sessionTitle -and $rows.titleSnapshot) {
+    $ts = $rows.titleSnapshot.val
+    if ($ts -and $ts.title) { $snap.sessionTitle = [string]$ts.title }
+  }
+  if (-not $snap.sessionTitle -and $selected) { $snap.sessionTitle = [string]$selected.Title }
+  if ($rows.contextActivity) {
+    $ca = $rows.contextActivity.val
+    if ($ca -and $ca.days) {
+      $key = (Get-Date).ToString('yyyy-MM-dd')
+      $prop = $ca.days.PSObject.Properties[$key]
+      if ($prop -and $prop.Value) {
+        $d = $prop.Value
+        $snap.today = [pscustomobject]@{
+          turns = [int]$d.turns; toolCalls = [int]$d.toolCalls
+          tokens = [double]$d.tokens; wallMs = [double]$d.wallMs
+        }
+      }
+    }
+  }
+  Update-SnapshotSessionFields $snap $selected $path
+  $script:lastSnap = $snap
+  return $snap
+}
+
+$script:dshHwnd = [IntPtr]::Zero
+$script:dshHwndTitle = ''
+function Get-DshHwnd {
+  $title = if ($env:DSH_ISLAND_DSH_TITLE) { $env:DSH_ISLAND_DSH_TITLE } else { 'DeepSeek Harness' }
+  if ($script:dshHwnd -ne [IntPtr]::Zero -and $script:dshHwndTitle -eq $title -and [W32]::IsWindow($script:dshHwnd)) { return $script:dshHwnd }
+  $h = [W32]::FindByTitle($title)
+  if ($h -ne [IntPtr]::Zero) { $script:dshHwnd = $h; $script:dshHwndTitle = $title }
+  else { $script:dshHwnd = [IntPtr]::Zero }
+  return $h
+}
+
+function Test-DshInForeground([IntPtr]$h = [IntPtr]::Zero) {
+  try {
+    if ($h -eq [IntPtr]::Zero) { $h = Get-DshHwnd }
+    if ($h -eq [IntPtr]::Zero) { return $false }
+    $fg = [W32]::GetForegroundWindow()
+    if ($fg -eq [IntPtr]::Zero) { return $false }
+    if ($fg -eq $h) { return $true }
+    $pFg = [uint32]0; $pDsh = [uint32]0
+    [void][W32]::GetWindowThreadProcessId($fg, [ref]$pFg)
+    [void][W32]::GetWindowThreadProcessId($h, [ref]$pDsh)
+    if ($pFg -gt 0 -and $pFg -eq $pDsh) { return $true }
+    $exposed = [W32]::IsWindowExposed($h)
+    if ($env:DSH_ISLAND_DEBUG -eq '1') {
+      try {
+        $rr = New-Object 'W32+RECT'
+        [void][W32]::GetWindowRect($h, [ref]$rr)
+        Write-IslandDebug ('probe fg=' + $fg + '(pid' + $pFg + ') dsh=' + $h + '(pid' + $pDsh + ') exposed=' + $exposed + ' rect=' + $rr.Left + ',' + $rr.Top + ',' + $rr.Right + ',' + $rr.Bottom)
+      } catch { Write-IslandDebug ('probe error=' + $_.Exception.Message) }
+    }
+    return $exposed
+  } catch { return $false }
+}
+
+function Activate-DshWindow {
+  $h = Get-DshHwnd
+  if ($h -eq [IntPtr]::Zero) {
+    try {
+      $p = Get-Process -Name 'DeepSeek Harness' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+      if ($p) { $h = [IntPtr]$p.MainWindowHandle }
+    } catch { }
+  }
+  if ($h -eq [IntPtr]::Zero) { return $false }
+  try {
+    if ([W32]::IsIconic($h)) { [void][W32]::ShowWindow($h, 9) }
+    else { [void][W32]::ShowWindow($h, 5) }
+  } catch { }
+  try {
+    [W32]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
+    try { [void][W32]::SetForegroundWindow($h) } finally { [W32]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero) }
+    [void][W32]::BringWindowToTop($h)
+    [void][W32]::SetWindowPos($h, [IntPtr]::Zero, 0, 0, 0, 0, 0x0001 -bor 0x0002 -bor 0x0040)
+  } catch { }
+  if ([W32]::GetForegroundWindow() -ne $h) {
+    try {
+      $procId = [uint32]0
+      [void][W32]::GetWindowThreadProcessId($h, [ref]$procId)
+      if ($procId -gt 0) { $sh = New-Object -ComObject WScript.Shell; [void]$sh.AppActivate([int]$procId) }
+    } catch { }
+  }
+  return ([W32]::GetForegroundWindow() -eq $h)
+}
+
+function Find-DshButton([IntPtr]$h, [string]$name) {
+  try {
+    $w = [System.Windows.Automation.AutomationElement]::FromHandle($h)
+    $c1 = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
+    $c2 = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $name)
+    $and = New-Object System.Windows.Automation.AndCondition($c1, $c2)
+    return $w.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $and)
+  } catch { return $null }
+}
+
+function Find-DshButtonByNames([IntPtr]$h, [string[]]$names) {
+  try {
+    $w = [System.Windows.Automation.AutomationElement]::FromHandle($h)
+    $c1 = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
+    $buttons = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $c1)
+    foreach ($b in $buttons) {
+      try {
+        if ($b.Current.IsOffscreen) { continue }
+        $aid = [string]$b.Current.AutomationId
+        if ($aid) {
+          foreach ($n in $names) {
+            if ($aid -eq $n -or $aid.IndexOf($n, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $b }
+          }
+        }
+      } catch { }
+    }
+    foreach ($b in $buttons) {
+      try {
+        if ($b.Current.IsOffscreen) { continue }
+        $n2 = [string]$b.Current.Name
+        if (-not $n2) { continue }
+        foreach ($n in $names) {
+          if ($n2.IndexOf($n, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $b }
+        }
+      } catch { }
+    }
+  } catch { }
+  return $null
+}
+
+function Test-DshPaused {
+  try {
+    $h = Get-DshHwnd
+    if ($h -eq [IntPtr]::Zero) { return $false }
+    return ($null -ne (Find-DshButtonByNames $h @('继续', '恢复', 'resume', 'Resume', 'Continue')))
+  } catch { return $false }
+}
+
+function Invoke-DshButton([string[]]$names) {
+  $h = Get-DshHwnd
+  if ($h -eq [IntPtr]::Zero) { throw '没找到 DSH 窗口' }
+  foreach ($n in $names) {
+    $b = Find-DshButton $h $n
+    if (-not $b) { $b = Find-DshButtonByNames $h @($n) }
+    if ($b) {
+      try {
+        $ip = $null
+        if ($b.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$ip)) { $ip.Invoke(); return $n }
+      } catch { }
+      $r = $b.Current.BoundingRectangle
+      if ($r.Width -gt 0 -and $r.Height -gt 0) {
+        [void][W32]::SetForegroundWindow($h)
+        [W32]::Click([int]($r.Left + $r.Width / 2), [int]($r.Top + $r.Height / 2))
+        return $n
+      }
+    }
+  }
+  return $null
+}
+
+function Stop-DshGeneration {
+  $hit = Invoke-DshButton @('停止生成', '停止', 'Stop', 'Stop generating')
+  if ($hit) { return ('已点 ' + $hit) }
+  $h = Get-DshHwnd
+  if ($h -eq [IntPtr]::Zero) { throw '没找到 DSH 窗口' }
+  $r = New-Object 'W32+RECT'
+  [void][W32]::GetWindowRect($h, [ref]$r)
+  $w = $r.Right - $r.Left; $hh = $r.Bottom - $r.Top
+  if ($w -le 0 -or $hh -le 0) { throw '窗口尺寸异常' }
+  $scale = 1.6
+  try { $dpi = [W32]::GetDpiForWindow($h); if ($dpi -gt 0) { $scale = $dpi / 96.0 } } catch { }
+  $cx = [int]((($r.Left + $r.Right) / 2) + 447 * $scale)
+  $cy = [int]($r.Bottom - 76 * $scale)
+  if ($cx -lt $r.Left -or $cx -gt $r.Right -or $cy -lt $r.Top -or $cy -gt $r.Bottom) {
+    $cx = [int]($r.Left + $w * 0.846); $cy = [int]($r.Top + $hh * 0.908)
+  }
+  [void][W32]::SetForegroundWindow($h)
+  [W32]::Click($cx, $cy)
+  return ('已点停止 -> ' + $cx + ',' + $cy)
+}
+
+$script:cfgScale = 1.0
+$script:marketMtime = [long]0
+function Read-MarketSettings {
+  try {
+    $found = $null
+    foreach ($candidate in @($MarketSettings, $LegacyMarketSettings)) {
+      if ($candidate -and (Test-Path -LiteralPath $candidate)) { $found = $candidate; break }
+    }
+    if ($null -eq $found) { $script:cfgScale = 1.0; return }
+    $mtime = [long](Get-Item -LiteralPath $found).LastWriteTimeUtc.Ticks
+    if ($mtime -eq $script:marketMtime) { return }
+    $mc = Get-Content -LiteralPath $found -Raw -Encoding UTF8 | ConvertFrom-Json
+    # 固定位置需求：位置不再跟随市场设置，尺寸上限压到 1.0，整体略小。
+    if ($mc.scale) { $script:cfgScale = [Math]::Max(0.8, [Math]::Min(1.0, [double]$mc.scale)) }
+    $script:marketMtime = $mtime
+  } catch { }
+}
+Read-MarketSettings
+
+$xaml = @'
+<Window xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
+ xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'
+ WindowStyle='None' AllowsTransparency='True' Background='Transparent'
+ Topmost='True' ShowInTaskbar='False' ShowActivated='False' SizeToContent='WidthAndHeight'
+ ResizeMode='NoResize' Title='DshIsland' FontFamily='Microsoft YaHei UI'>
+ <Window.Resources>
+  <Style x:Key='PillBtn' TargetType='Button'>
+   <Setter Property='Foreground' Value='#FFFFFF'/>
+   <Setter Property='FontSize' Value='11.5'/>
+   <Setter Property='Cursor' Value='Hand'/>
+   <Setter Property='Padding' Value='10,4'/>
+   <Setter Property='Template'>
+    <Setter.Value>
+     <ControlTemplate TargetType='Button'>
+      <Border x:Name='bd' CornerRadius='14' Background='{TemplateBinding Background}' Padding='{TemplateBinding Padding}'>
+       <ContentPresenter HorizontalAlignment='Center' VerticalAlignment='Center'/>
+      </Border>
+      <ControlTemplate.Triggers>
+       <Trigger Property='IsMouseOver' Value='True'>
+        <Setter TargetName='bd' Property='Opacity' Value='0.8'/>
+       </Trigger>
+      </ControlTemplate.Triggers>
+     </ControlTemplate>
+    </Setter.Value>
+   </Setter>
+  </Style>
+ </Window.Resources>
+ <Grid>
+  <Grid.LayoutTransform>
+   <ScaleTransform x:Name='ScaleTf' ScaleX='1' ScaleY='1'/>
+  </Grid.LayoutTransform>
+   <Border x:Name='Root' CornerRadius='20' Background='#B32A2A33' BorderBrush='#3AFFFFFF' BorderThickness='1' Padding='10,8,10,8'>
+   <StackPanel Orientation='Vertical'>
+    <Grid x:Name='CompactRow'>
+     <Grid.ColumnDefinitions>
+      <ColumnDefinition Width='Auto'/>
+      <ColumnDefinition Width='*'/>
+      <ColumnDefinition Width='Auto'/>
+     </Grid.ColumnDefinitions>
+     <Grid Width='28' Height='28' Margin='0,0,9,0' VerticalAlignment='Center'>
+      <Path x:Name='Whale' Width='21' Height='21' Stretch='Uniform' HorizontalAlignment='Center' VerticalAlignment='Center' Fill='#F5F5F7'/>
+      <Ellipse x:Name='RingTrack' Width='28' Height='28' Stroke='#2AFFFFFF' StrokeThickness='1.6' Visibility='Collapsed'/>
+      <Ellipse x:Name='RingFg' Width='28' Height='28' Stroke='#0A84FF' StrokeThickness='1.6' StrokeDashArray='0,999' Visibility='Collapsed'/>
+      <Ellipse x:Name='AccentDot' Width='6' Height='6' Fill='#64D2FF' HorizontalAlignment='Right' VerticalAlignment='Bottom' Margin='0,0,1,1'/>
+     </Grid>
+     <StackPanel Grid.Column='1' VerticalAlignment='Center'>
+      <TextBlock x:Name='PrimaryText' Text='--:--' FontSize='13' FontWeight='SemiBold' Foreground='#F5F5F7' TextTrimming='CharacterEllipsis' MaxWidth='190'/>
+      <TextBlock x:Name='SecondaryText' Text='12月13日 星期六' FontSize='9.5' Foreground='#8E8E93' Margin='0,1,0,0' TextTrimming='CharacterEllipsis' MaxWidth='190'/>
+     </StackPanel>
+     <StackPanel Grid.Column='2' Orientation='Horizontal' VerticalAlignment='Center' Margin='12,0,0,0'>
+      <Border x:Name='SessionBadge' Visibility='Collapsed' Background='#1FFFFFFF' CornerRadius='7' Padding='5,1' Margin='0,0,6,0' VerticalAlignment='Center'>
+       <TextBlock x:Name='SessionBadgeText' Text='+1' FontSize='9.5' Foreground='#AEAEB2'/>
+      </Border>
+      <TextBlock x:Name='RightText' FontSize='12.5' FontWeight='SemiBold' Foreground='#64D2FF' VerticalAlignment='Center'/>
+     </StackPanel>
+    </Grid>
+    <StackPanel x:Name='Expand' Visibility='Collapsed' Margin='0,12,0,0' Width='344'>
+     <Grid>
+      <Grid.ColumnDefinitions>
+       <ColumnDefinition Width='*'/>
+       <ColumnDefinition Width='Auto'/>
+      </Grid.ColumnDefinitions>
+      <StackPanel Orientation='Horizontal' VerticalAlignment='Center'>
+       <Ellipse x:Name='HeaderDot' Width='7' Height='7' Fill='#64D2FF' Margin='0,0,7,0'/>
+        <TextBlock x:Name='HeaderTitle' Text='空闲' FontSize='11' FontWeight='SemiBold' Foreground='#F5F5F7'/>
+      </StackPanel>
+      <StackPanel Grid.Column='1' Orientation='Horizontal' VerticalAlignment='Center'>
+       <TextBlock x:Name='HeaderRight' Text='DeepSeek Island' FontSize='10' Foreground='#636366' VerticalAlignment='Center'/>
+       <Button x:Name='BtnCollapse' Style='{StaticResource PillBtn}' Content='收起' Background='#1FFFFFFF' Foreground='#AEAEB2' Padding='7,2' FontSize='9.5' Margin='7,0,0,0' Visibility='Collapsed'/>
+      </StackPanel>
+     </Grid>
+      <StackPanel x:Name='SessionListWrap' Visibility='Collapsed' Margin='0,9,0,0'>
+       <Grid>
+        <Grid.ColumnDefinitions>
+         <ColumnDefinition Width='*'/>
+         <ColumnDefinition Width='Auto'/>
+        </Grid.ColumnDefinitions>
+        <TextBlock Text='会话' FontSize='10' Foreground='#636366' VerticalAlignment='Center'/>
+        <Button x:Name='BtnFollow' Grid.Column='1' Style='{StaticResource PillBtn}' Content='跟随最新' Background='#1FFFFFFF' Foreground='#AEAEB2' Padding='7,2' FontSize='9.5'/>
+       </Grid>
+       <StackPanel x:Name='SessionList' Margin='0,4,0,0'/>
+      </StackPanel>
+      <StackPanel x:Name='IdlePanel' Visibility='Collapsed'>
+       <StackPanel Margin='0,16,0,0' HorizontalAlignment='Center'>
+        <TextBlock x:Name='IdleClock' Text='--:--' FontSize='40' FontWeight='SemiBold' Foreground='#F5F5F7' HorizontalAlignment='Center'/>
+        <TextBlock x:Name='IdleDate' Text='12月13日 星期六' FontSize='11' Foreground='#8E8E93' Margin='0,2,0,0' HorizontalAlignment='Center'/>
+       </StackPanel>
+       <Border Height='1' Background='#18FFFFFF' Margin='0,16,0,0'/>
+       <TextBlock Text='今日概览' FontSize='10' Foreground='#636366' Margin='0,12,0,0'/>
+       <Grid Margin='0,7,0,0'>
+        <Grid.ColumnDefinitions>
+         <ColumnDefinition Width='*'/>
+         <ColumnDefinition Width='*'/>
+        <ColumnDefinition Width='*'/>
+        <ColumnDefinition Width='*'/>
+       </Grid.ColumnDefinitions>
+       <StackPanel Grid.Column='0'>
+        <TextBlock x:Name='IdleTurns' Text='0' FontSize='15' FontWeight='SemiBold' Foreground='#F5F5F7'/>
+        <TextBlock Text='今日轮次' FontSize='9' Foreground='#636366' Margin='0,1,0,0'/>
+       </StackPanel>
+       <StackPanel Grid.Column='1'>
+        <TextBlock x:Name='IdleTools' Text='0' FontSize='15' FontWeight='SemiBold' Foreground='#F5F5F7'/>
+        <TextBlock Text='工具调用' FontSize='9' Foreground='#636366' Margin='0,1,0,0'/>
+       </StackPanel>
+       <StackPanel Grid.Column='2'>
+        <TextBlock x:Name='IdleTokens' Text='0' FontSize='15' FontWeight='SemiBold' Foreground='#F5F5F7'/>
+        <TextBlock Text='今日 Token' FontSize='9' Foreground='#636366' Margin='0,1,0,0'/>
+       </StackPanel>
+       <StackPanel Grid.Column='3'>
+        <TextBlock x:Name='IdleTime' Text='0m' FontSize='15' FontWeight='SemiBold' Foreground='#F5F5F7'/>
+         <TextBlock Text='工作时长' FontSize='9' Foreground='#636366' Margin='0,1,0,0'/>
+        </StackPanel>
+       </Grid>
+       <StackPanel Orientation='Horizontal' Margin='0,14,0,0'>
+        <Button x:Name='BtnFocusIdle' Style='{StaticResource PillBtn}' Content='↗ 打开 Harness' Background='#3340A0FF' Foreground='#7FB8FF'/>
+      </StackPanel>
+     </StackPanel>
+     <StackPanel x:Name='ActivePanel' Visibility='Collapsed'>
+      <TextBlock x:Name='SessionTitle' Text='当前会话' FontSize='15' FontWeight='SemiBold' Foreground='#F5F5F7' TextWrapping='Wrap' MaxHeight='42'/>
+      <TextBlock x:Name='CurrentStep' Text='' FontSize='11.5' Foreground='#AEAEB2' TextWrapping='Wrap' Margin='0,4,0,0' MaxHeight='36'/>
+      <Grid Margin='0,12,0,0'>
+       <Grid.ColumnDefinitions>
+        <ColumnDefinition Width='*'/>
+        <ColumnDefinition Width='Auto'/>
+       </Grid.ColumnDefinitions>
+       <TextBlock Text='计划进度' FontSize='10' Foreground='#636366' VerticalAlignment='Center'/>
+       <TextBlock x:Name='ProgressText' Grid.Column='1' Text='0/0' FontSize='10.5' FontWeight='SemiBold' Foreground='#7FB8FF' VerticalAlignment='Center'/>
+      </Grid>
+      <Border x:Name='BarBg' Height='5' Background='#26FFFFFF' CornerRadius='2.5' Margin='0,6,0,0'>
+       <Border x:Name='BarFg' HorizontalAlignment='Left' Width='0' Height='5' Background='#0A84FF' CornerRadius='2.5'/>
+      </Border>
+      <StackPanel x:Name='PlanList' Margin='0,8,0,0'/>
+      <TextBlock Text='最近动态' FontSize='10' Foreground='#636366' Margin='0,12,0,3'/>
+      <StackPanel x:Name='RecentLines'/>
+      <Grid Margin='0,13,0,0'>
+       <Grid.ColumnDefinitions>
+        <ColumnDefinition Width='*'/>
+        <ColumnDefinition Width='*'/>
+        <ColumnDefinition Width='*'/>
+       </Grid.ColumnDefinitions>
+       <StackPanel Grid.Column='0'>
+        <TextBlock x:Name='ContextText' Text='--' FontSize='13' FontWeight='SemiBold' Foreground='#F5F5F7'/>
+        <TextBlock x:Name='ContextLabel' Text='上下文' FontSize='9' Foreground='#636366' Margin='0,1,0,0' TextTrimming='CharacterEllipsis'/>
+       </StackPanel>
+       <StackPanel Grid.Column='1'>
+        <TextBlock x:Name='StepText' Text='0' FontSize='13' FontWeight='SemiBold' Foreground='#F5F5F7'/>
+        <TextBlock Text='本轮步数' FontSize='9' Foreground='#636366' Margin='0,1,0,0'/>
+       </StackPanel>
+       <StackPanel Grid.Column='2'>
+        <TextBlock x:Name='ModelText' Text='--' FontSize='13' FontWeight='SemiBold' Foreground='#F5F5F7' TextTrimming='CharacterEllipsis'/>
+        <TextBlock Text='模型' FontSize='9' Foreground='#636366' Margin='0,1,0,0'/>
+       </StackPanel>
+      </Grid>
+      <StackPanel Orientation='Horizontal' Margin='0,14,0,0'>
+       <Button x:Name='BtnPause' Style='{StaticResource PillBtn}' Content='⏸ 暂停' Background='#33FFD60A' Foreground='#FFD60A' Margin='0,0,8,0'/>
+       <Button x:Name='BtnStop' Style='{StaticResource PillBtn}' Content='■ 打断' Background='#33FF6B6B' Foreground='#FF8080' Margin='0,0,8,0'/>
+       <Button x:Name='BtnFocus' Style='{StaticResource PillBtn}' Content='↗ 到 DSH' Background='#3340A0FF' Foreground='#7FB8FF'/>
+      </StackPanel>
+     </StackPanel>
+    </StackPanel>
+   </StackPanel>
+  </Border>
+ </Grid>
+</Window>
+'@
+
+$reader = New-Object System.Xml.XmlNodeReader ([xml]$xaml)
+$win = [Windows.Markup.XamlReader]::Load($reader)
+if ($env:DSH_ISLAND_WINDOW_TITLE) { $win.Title = $env:DSH_ISLAND_WINDOW_TITLE }
+$Root = $win.FindName('Root')
+$CompactRow = $win.FindName('CompactRow')
+$ScaleTf = $win.FindName('ScaleTf')
+$Whale = $win.FindName('Whale')
+$RingTrack = $win.FindName('RingTrack')
+$RingFg = $win.FindName('RingFg')
+$AccentDot = $win.FindName('AccentDot')
+$PrimaryText = $win.FindName('PrimaryText')
+$SecondaryText = $win.FindName('SecondaryText')
+$RightText = $win.FindName('RightText')
+$Expand = $win.FindName('Expand')
+$HeaderDot = $win.FindName('HeaderDot')
+$HeaderTitle = $win.FindName('HeaderTitle')
+$HeaderRight = $win.FindName('HeaderRight')
+$BtnCollapse = $win.FindName('BtnCollapse')
+$IdlePanel = $win.FindName('IdlePanel')
+$ActivePanel = $win.FindName('ActivePanel')
+$IdleClock = $win.FindName('IdleClock')
+$IdleDate = $win.FindName('IdleDate')
+$IdleTurns = $win.FindName('IdleTurns')
+$IdleTools = $win.FindName('IdleTools')
+$IdleTokens = $win.FindName('IdleTokens')
+$IdleTime = $win.FindName('IdleTime')
+$SessionTitle = $win.FindName('SessionTitle')
+$CurrentStep = $win.FindName('CurrentStep')
+$ProgressText = $win.FindName('ProgressText')
+$BarBg = $win.FindName('BarBg')
+$BarFg = $win.FindName('BarFg')
+$PlanList = $win.FindName('PlanList')
+$RecentLines = $win.FindName('RecentLines')
+$ContextText = $win.FindName('ContextText')
+$ContextLabel = $win.FindName('ContextLabel')
+$StepText = $win.FindName('StepText')
+$ModelText = $win.FindName('ModelText')
+$BtnPause = $win.FindName('BtnPause')
+$BtnStop = $win.FindName('BtnStop')
+$BtnFocus = $win.FindName('BtnFocus')
+$BtnFocusIdle = $win.FindName('BtnFocusIdle')
+$SessionBadge = $win.FindName('SessionBadge')
+$SessionBadgeText = $win.FindName('SessionBadgeText')
+$SessionListWrap = $win.FindName('SessionListWrap')
+$SessionList = $win.FindName('SessionList')
+$BtnFollow = $win.FindName('BtnFollow')
+$TaskText = $HeaderRight
+$ScaleTf.ScaleX = $script:cfgScale; $ScaleTf.ScaleY = $script:cfgScale
+
+$script:whaleData = ''
+try {
+  $asset = $null
+  foreach ($candidate in @((Join-Path $PSScriptRoot 'deepseek.svg'), (Join-Path (Split-Path -Parent $PSScriptRoot) 'deepseek.svg'), 'D:/dsh-data/dsh-island/deepseek.svg')) {
+    if ($candidate -and (Test-Path -LiteralPath $candidate)) { $asset = $candidate; break }
+  }
+  if ($null -eq $asset) { throw 'deepseek.svg not found' }
+  [xml]$svg = Get-Content -LiteralPath $asset -Raw -Encoding UTF8
+  $script:whaleData = [string]$svg.svg.path.d
+} catch { }
+if ($script:whaleData) {
+  try {
+    $geo = [Windows.Media.Geometry]::Parse($script:whaleData)
+    $Whale.Data = $geo
+  } catch { }
+}
+
+$script:brushConv = [Windows.Media.BrushConverter]::new()
+$script:brushCache = @{}
+function Get-Brush([string]$hex) {
+  $b = $script:brushCache[$hex]
+  if ($null -eq $b) { try { $b = $script:brushConv.ConvertFromString($hex); $script:brushCache[$hex] = $b } catch { $b = $null } }
+  return $b
+}
+function Set-Brush($el, $prop, $hex) { try { $el.$prop = Get-Brush $hex } catch { } }
+
+$script:appliedTransparent = $null
+function Apply-IslandSkin([bool]$transparent) {
+  if ($null -ne $script:appliedTransparent -and $script:appliedTransparent -eq $transparent) { return }
+  $script:appliedTransparent = $transparent
+  if ($transparent) { Set-Brush $Root 'Background' '#B32A2A33' } else { Set-Brush $Root 'Background' '#FF0B0B0F' }
+}
+Apply-IslandSkin ([bool]$script:islandSettings.transparent)
+
+function Add-RecentLineRow($panel, $line) {
+  $sp = New-Object System.Windows.Controls.StackPanel
+  $sp.Orientation = 'Horizontal'
+  $sp.Margin = '0,3,0,0'
+  $dot = New-Object System.Windows.Shapes.Ellipse
+  $dot.Width = 4; $dot.Height = 4; $dot.Fill = (Get-Brush '#0A84FF')
+  $dot.Margin = '0,5,7,0'; $dot.VerticalAlignment = 'Top'
+  [void]$sp.Children.Add($dot)
+  $tb = New-Object System.Windows.Controls.TextBlock
+  $tb.Text = [string]$line.text
+  $tb.FontSize = 10.8
+  $tb.Foreground = (Get-Brush '#AEAEB2')
+  $tb.TextTrimming = 'CharacterEllipsis'
+  $tb.MaxWidth = 300
+  [void]$sp.Children.Add($tb)
+  [void]$panel.Children.Add($sp)
+}
+
+function Add-PlanRow($panel, $item, $currentText) {
+  $sp = New-Object System.Windows.Controls.StackPanel
+  $sp.Orientation = 'Horizontal'
+  $sp.Margin = '0,2,0,0'
+  $g = New-Object System.Windows.Controls.TextBlock
+  $g.Width = 16; $g.FontSize = 10.5; $g.VerticalAlignment = 'Top'
+  $t = New-Object System.Windows.Controls.TextBlock
+  $t.Text = [string]$item.text
+  $t.FontSize = 11.2
+  $t.TextWrapping = 'NoWrap'
+  $t.TextTrimming = 'CharacterEllipsis'
+  $t.MaxWidth = 306
+  if ($item.done) {
+    $g.Text = '✓'; $g.Foreground = (Get-Brush '#30D158')
+    $t.Foreground = (Get-Brush '#7C7C82')
+  } elseif ($item.text -eq $currentText) {
+    $g.Text = '●'; $g.Foreground = (Get-Brush '#0A84FF')
+    $t.Foreground = (Get-Brush '#F5F5F7')
+    $t.FontWeight = 'SemiBold'
+  } else {
+    $g.Text = '○'; $g.Foreground = (Get-Brush '#5A5A60')
+    $t.Foreground = (Get-Brush '#AEAEB2')
+  }
+  [void]$sp.Children.Add($g); [void]$sp.Children.Add($t)
+  [void]$panel.Children.Add($sp)
+}
+
+function Add-SessionRow($panel, $sess) {
+  $btn = New-Object System.Windows.Controls.Button
+  try { $btn.Style = $win.FindResource('PillBtn') } catch { }
+  $btn.Padding = '7,5'
+  $btn.Margin = '0,2,0,0'
+  $btn.HorizontalAlignment = 'Stretch'
+  $btn.HorizontalContentAlignment = 'Stretch'
+  $btn.VerticalContentAlignment = 'Center'
+  $btn.Background = (Get-Brush $(if ($sess.selected) { '#3340A0FF' } elseif ($sess.active) { '#18FFFFFF' } else { '#0DFFFFFF' }))
+  $btn.Tag = [string]$sess.id
+  $btn.ToolTip = '点击固定此会话'
+  $g = New-Object System.Windows.Controls.Grid
+  foreach ($w in @('Auto', '*', 'Auto')) {
+    $c = New-Object System.Windows.Controls.ColumnDefinition
+    if ($w -eq '*') { $c.Width = [System.Windows.GridLength]::new(1, [System.Windows.GridUnitType]::Star) }
+    else { $c.Width = [System.Windows.GridLength]::Auto }
+    [void]$g.ColumnDefinitions.Add($c)
+  }
+  $dot = New-Object System.Windows.Shapes.Ellipse
+  $dot.Width = 6; $dot.Height = 6
+  $dot.Fill = (Get-Brush $(if ($sess.paused) { '#FFD60A' } elseif ($sess.active) { '#30D158' } else { '#636366' }))
+  $dot.Margin = '0,0,7,0'; $dot.VerticalAlignment = 'Center'
+  [void]$g.Children.Add($dot)
+  $t = New-Object System.Windows.Controls.TextBlock
+  $t.Text = [string]$sess.title
+  $t.FontSize = 10.8
+  $t.Foreground = (Get-Brush $(if ($sess.selected) { '#F5F5F7' } else { '#D1D1D6' }))
+  $t.TextTrimming = 'CharacterEllipsis'
+  $t.VerticalAlignment = 'Center'
+  [System.Windows.Controls.Grid]::SetColumn($t, 1)
+  [void]$g.Children.Add($t)
+  $st = New-Object System.Windows.Controls.TextBlock
+  $st.Text = $(if ($sess.selected) { '已固定' } elseif ($sess.paused) { '已暂停' } elseif ($sess.active) { '运行中' } else { '空闲' })
+  $st.FontSize = 9.2
+  $st.Foreground = (Get-Brush $(if ($sess.selected) { '#7FB8FF' } elseif ($sess.active) { '#30D158' } else { '#636366' }))
+  $st.Margin = '7,0,0,0'; $st.VerticalAlignment = 'Center'
+  [System.Windows.Controls.Grid]::SetColumn($st, 2)
+  [void]$g.Children.Add($st)
+  $g.Width = 310
+  $btn.Content = $g
+  $btn.Add_Click({
+    param($sender, $e)
+    try {
+      Set-IslandSelectionMode 'pinned' ([string]$sender.Tag)
+      Reset-IslandRender
+      try { Update-Island } catch { }
+    } catch { }
+  })
+  [void]$panel.Children.Add($btn)
+}
+
+function Update-Island {
+  $cfg = Read-IslandSettings
+  Apply-IslandSkin ([bool]$cfg.transparent)
+  if ($cfg.mtime -ne $script:islandSettings.mtime) {
+    if ($cfg.transparent -ne $script:islandSettings.transparent) { $script:previewUntil = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 5000 }
+    $script:islandSettings = $cfg
+  }
+  $previewNow = ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -lt $script:previewUntil)
+  if (-not $cfg.enabled) {
+    try { $timer.Stop(); [CacheSignal]::Stop(); $win.Close() } catch { }
+    return
+  }
+  if ($cfg.backgroundOnly) {
+    $hDsh = Get-DshHwnd
+    $fgNow = Test-DshInForeground $hDsh
+    if ($env:DSH_ISLAND_DEBUG -eq '1') {
+      try {
+        $fgDbg = [W32]::GetForegroundWindow()
+        $pFgDbg = [uint32]0; $pDshDbg = [uint32]0
+        [void][W32]::GetWindowThreadProcessId($fgDbg, [ref]$pFgDbg)
+        [void][W32]::GetWindowThreadProcessId($hDsh, [ref]$pDshDbg)
+        Write-IslandDebug ('bg tick foreground=' + $fgNow + ' hiddenBefore=' + $script:islandHidden + ' fg=' + $fgDbg + '(pid' + $pFgDbg + ') dsh=' + $hDsh + '(pid' + $pDshDbg + ',vis' + [W32]::IsWindowVisible($hDsh) + ')')
+      } catch { Write-IslandDebug ('bg tick foreground=' + $fgNow + ' hiddenBefore=' + $script:islandHidden + ' probeError=' + $_.Exception.Message) }
+    }
+    if ($fgNow -and -not $previewNow) {
+      $script:islandHidden = $true
+      Hide-IslandWindow
+      try { [CacheSignal]::Stop() } catch { }
+      return
+    } elseif ($script:islandHidden) {
+      $script:islandHidden = $false; Show-IslandWindow
+    }
+  } elseif ($script:islandHidden) {
+    $script:islandHidden = $false; Show-IslandWindow
+  }
+  $s = Get-Snapshot
+  if (-not $s) { $PrimaryText.Text = '(读不到会话)'; return }
+  if ($script:tick % 8 -eq 0) {
+    $oldScale = $script:cfgScale
+    Read-MarketSettings
+    if ($script:cfgScale -ne $oldScale) { $ScaleTf.ScaleX = $script:cfgScale; $ScaleTf.ScaleY = $script:cfgScale; Center-Soon }
+  }
+  if ($env:DSH_ISLAND_NO_WATCH -ne '1') {
+    try {
+      if ($s.idle -and -not $s.paused) { [CacheSignal]::Stop() }
+      elseif ($script:lastPath) {
+        $target = [System.IO.Path]::GetFileName($script:lastPath)
+        if (-not [CacheSignal]::IsRunning()) { [CacheSignal]::Start($CacheDir, $target, $win.Dispatcher, [Action]{ Update-Island }) }
+        else { [CacheSignal]::SetTarget($target) }
+      }
+    } catch { }
+  }
+  if ($s.idle) { $script:pausedProbe = $false }
+  elseif ($script:tick % 8 -eq 0) { $script:pausedProbe = Test-DshPaused }
+  $now = Get-Date
+  $clock = $now.ToString('HH:mm')
+  $date = $now.ToString('M月d日 dddd', [Globalization.CultureInfo]::GetCultureInfo('zh-CN'))
+  $paused = ([bool]$s.paused) -or $script:pausedProbe
+  $hasTask = [bool]$s.hasTask
+  $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+  $contextPct = [double]$s.contextPct
+  $contextColor = ''
+  if ($contextPct -ge 85) { $contextColor = '#FF453A' }
+  elseif ($contextPct -ge 70) { $contextColor = '#FFD60A' }
+  $currentSessionId = [string]$s.sessionId
+  $completion = Get-IslandCompletionState -PreviousActive $script:prevTaskActive -PreviousDone $script:prevTaskDone -PreviousTotal $script:prevTaskTotal -CurrentActive $hasTask -CurrentDone ([int]$s.done) -CurrentTotal ([int]$s.total) -Paused $paused -NowMs $nowMs -Until $script:completionUntil -PreviousSessionId ([string]$script:prevTaskSessionId) -CurrentSessionId $currentSessionId
+  $script:completionUntil = [long]$completion.CompletionUntil
+  $showCompletion = [bool]$completion.Show
+  $script:prevTaskActive = $hasTask
+  $script:prevTaskDone = [int]$s.done
+  $script:prevTaskTotal = [int]$s.total
+  $script:prevTaskSessionId = $currentSessionId
+  $elapsed = ''
+  if ($s.turnStartedAt -gt 0) {
+    $elapsed = Format-Elapsed ([double]([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) - [double]$s.turnStartedAt)
+  }
+  $uiColor = $s.color
+  if ($showCompletion) {
+    $uiColor = '#30D158'; $header = '已完成'
+    $primary = '✓ 任务完成'
+    $secondary = $(if ($s.task) { $s.task } else { '目标已全部完成' })
+    $right = '完成'
+  } elseif ($paused) {
+    $uiColor = '#FFD60A'; $header = '已暂停'
+    $primary = '已暂停'
+    $secondary = $(if ($s.task) { $s.task + ' · 已用 ' + $elapsed } else { '任务已暂停' })
+    $right = '暂停'
+  } elseif ($s.idle) {
+    $uiColor = '#64D2FF'; $header = '空闲'
+    $primary = $clock
+    $secondary = $date
+    $right = ''
+  } else {
+    $header = $s.state
+    $primary = $(if ($s.narr) { $s.narr } else { $s.state })
+    $secondary = $(if ($hasTask) { $s.task + ' · 已用 ' + $elapsed } else { '正在处理' })
+    $right = $(if ($hasTask -and $s.pct) { $s.pct } else { $elapsed })
+  }
+  $itemsSig = ''
+  foreach ($it in @($s.items)) { $itemsSig += ($it.id + ':' + [int]$it.done + ';') }
+  $linesSig = ''
+  foreach ($l in @($s.recentLines)) { $linesSig += ([string]$l.text + ';') }
+  $sessionsSig = ''
+  foreach ($ss in @($s.sessionList)) { $sessionsSig += ($ss.id + ':' + [int]$ss.active + ':' + [int]$ss.paused + ':' + [int]$ss.selected + ':' + $ss.title + ';') }
+  $sessionsSig += ('|' + $s.sessionCount + '|' + $s.activeCount + '|' + [int]$s.sessionPinned)
+  $listSig = ($itemsSig + '|' + $linesSig + '|' + $s.current + '|' + $hasTask + '|' + $sessionsSig)
+  $badge = ''
+  if ([int]$s.activeCount -gt 1) { $badge = '+' + ([int]$s.activeCount - 1) }
+  $compactSig = ($primary + '|' + $uiColor + '|' + $header + '|' + $paused + '|' + $hasTask + '|' + $s.ratio + '|' + $s.task + '|' + $badge + '|' + $contextColor + '|' + [int]$showCompletion)
+  $expandSig = ($s.task + '|' + $s.total + '|' + $s.done + '|' + $s.current + '|' + $s.today.turns + '|' + $s.today.toolCalls + '|' + $s.today.tokens + '|' + $s.today.wallMs + '|' + $s.contextPct + '|' + $s.contextText + '|' + $s.stepNow + '|' + $s.modelShort + '|' + $s.sessionTitle + '|' + $clock + '|' + $date + '|' + $paused + '|' + $hasTask + '|' + $sessionsSig)
+  $compactChanged = ($compactSig -ne $script:lastCompactSig)
+  $script:lastCompactSig = $compactSig
+  $expandVisible = ($Expand.Visibility -eq 'Visible') -or $script:pinned
+  $expandNeeds = $expandVisible -and ($expandSig -ne $script:lastExpandRenderedSig)
+  $rebuildLists = $expandVisible -and ($listSig -ne $script:lastListSig)
+  if (-not $compactChanged -and -not $expandNeeds -and -not $rebuildLists) {
+    if ($PrimaryText.Text -ne $primary) { $PrimaryText.Text = $primary }
+    if ($SecondaryText.Text -ne $secondary) { $SecondaryText.Text = $secondary }
+    if ($RightText.Text -ne $right) { $RightText.Text = $right }
+    return
+  }
+  if ($compactChanged) {
+    $PrimaryText.Text = $primary
+    $SecondaryText.Text = $secondary
+    $RightText.Text = $right
+    $HeaderTitle.Text = $header
+    Set-Brush $PrimaryText 'Foreground' '#F5F5F7'
+    Set-Brush $SecondaryText 'Foreground' '#8E8E93'
+    Set-Brush $RightText 'Foreground' $uiColor
+    Set-Brush $HeaderDot 'Fill' $uiColor
+    Set-Brush $HeaderTitle 'Foreground' $uiColor
+    $ringColor = $(if ($contextColor) { $contextColor } else { $uiColor })
+    Set-Brush $AccentDot 'Fill' $ringColor
+    Set-Brush $RingFg 'Stroke' $ringColor
+    Set-Brush $Whale 'Fill' $(if ($paused) { '#B8B8BD' } else { '#F5F5F7' })
+    if ($badge) { $SessionBadgeText.Text = $badge; $SessionBadge.ToolTip = ('共 ' + $s.activeCount + ' 个活跃会话'); $SessionBadge.Visibility = 'Visible' }
+    else { $SessionBadge.Visibility = 'Collapsed' }
+    $RingTrack.Visibility = $(if ($hasTask) { 'Visible' } else { 'Collapsed' })
+    $RingFg.Visibility = $(if ($hasTask) { 'Visible' } else { 'Collapsed' })
+    if ($contextColor) { $AccentDot.Visibility = 'Visible' }
+    else { $AccentDot.Visibility = $(if ($hasTask) { 'Collapsed' } else { 'Visible' }) }
+    $ringLen = 51.8
+    $a = [math]::Max(0.0, [math]::Min(1.0, [double]$s.ratio)) * $ringLen
+    $av = $a.ToString('0.###', [Globalization.CultureInfo]::InvariantCulture)
+    try { $RingFg.StrokeDashArray = [Windows.Media.DoubleCollection]::Parse($av + ',' + $ringLen) } catch { }
+  }
+  if ($expandNeeds -or $rebuildLists) {
+    $HeaderRight.Text = $(if ($s.idle) { 'DeepSeek Island' } else { $s.task })
+    $HeaderRight.Foreground = (Get-Brush '#636366')
+    $SessionListWrap.Visibility = $(if (@($s.sessionList).Count -gt 1 -or $s.sessionPinned) { 'Visible' } else { 'Collapsed' })
+    $BtnFollow.Visibility = $(if ($s.sessionPinned) { 'Visible' } else { 'Collapsed' })
+    $IdlePanel.Visibility = $(if ($s.idle -and -not $paused) { 'Visible' } else { 'Collapsed' })
+    $ActivePanel.Visibility = $(if ($s.idle -and -not $paused) { 'Collapsed' } else { 'Visible' })
+    $IdleClock.Text = $clock
+    $IdleDate.Text = $date
+    $IdleTurns.Text = [string]$s.today.turns
+    $IdleTools.Text = [string]$s.today.toolCalls
+    $IdleTokens.Text = Format-TokenCount ([double]$s.today.tokens)
+    $IdleTime.Text = Format-Wall ([double]$s.today.wallMs)
+    $SessionTitle.Text = $(if ($s.sessionTitle) { $s.sessionTitle } else { '当前会话' })
+    $CurrentStep.Text = $(if ($s.current) { '下一步 · ' + $s.current } else { $s.narr })
+    $ProgressText.Text = ('' + $s.done + '/' + $s.total + ' · ' + $s.pct)
+    $BarBg.Visibility = $(if ($hasTask) { 'Visible' } else { 'Collapsed' })
+    $BarFg.Width = [double](344 * [double]$s.ratio)
+    if ($rebuildLists) {
+      $PlanList.Children.Clear()
+      foreach ($it in @($s.items)) { Add-PlanRow $PlanList $it $s.current }
+      $RecentLines.Children.Clear()
+      foreach ($l in @($s.recentLines)) { Add-RecentLineRow $RecentLines $l }
+      $SessionList.Children.Clear()
+      foreach ($ss in @($s.sessionList)) { Add-SessionRow $SessionList $ss }
+      $script:lastListSig = $listSig
+    }
+    $ContextText.Text = ('' + $s.contextPct + '%')
+    $ContextLabel.Text = $(if ($s.contextText) { '上下文 ' + $s.contextText } else { '上下文' })
+    if ($contextColor) { Set-Brush $ContextText 'Foreground' $contextColor; Set-Brush $ContextLabel 'Foreground' $contextColor }
+    else { Set-Brush $ContextText 'Foreground' '#F5F5F7'; Set-Brush $ContextLabel 'Foreground' '#636366' }
+    $StepText.Text = [string]$s.stepNow
+    $ModelText.Text = $(if ($s.modelShort) { $s.modelShort } else { '--' })
+    $BtnPause.Visibility = $(if (-not $s.idle -or $paused) { 'Visible' } else { 'Collapsed' })
+    $BtnStop.Visibility = $(if (-not $s.idle -or $paused) { 'Visible' } else { 'Collapsed' })
+    if ($paused) { $BtnPause.Content = '▶ 继续'; Set-Brush $BtnPause 'Foreground' '#30D158'; Set-Brush $BtnPause 'Background' '#3330D158' }
+    else { $BtnPause.Content = '⏸ 暂停'; Set-Brush $BtnPause 'Foreground' '#FFD60A'; Set-Brush $BtnPause 'Background' '#33FFD60A' }
+    $script:lastExpandRenderedSig = $expandSig
+  }
+}
+
+$script:pinned = $false
+function Collapse-Island {
+  $script:pinned = $false
+  try { $hover.Stop() } catch { }
+  try { $BtnCollapse.Visibility = 'Collapsed' } catch { }
+  $Expand.Visibility = 'Collapsed'
+  $CompactRow.Visibility = 'Visible'
+  Center-Soon
+}
+$script:anchorCx = $null
+$script:refreshTimer = $null
+function Reset-IslandRender {
+  $script:lastCompactSig = ''
+  $script:lastExpandRenderedSig = ''
+  $script:lastListSig = ''
+  # 暂停/手动刷新后不应把上一轮的完成状态带回来。
+  $script:prevTaskActive = $false
+  $script:prevTaskDone = 0
+  $script:prevTaskTotal = 0
+  $script:prevTaskSessionId = ''
+  $script:completionUntil = [long]0
+}
+function Schedule-IslandRefresh([int]$ms) {
+  try {
+    if ($null -eq $script:refreshTimer) {
+      $script:refreshTimer = New-Object System.Windows.Threading.DispatcherTimer
+      $script:refreshTimer.Add_Tick({
+        param($sender, $e)
+        $sender.Stop()
+        Reset-IslandRender
+        try { Update-Island } catch { }
+      })
+    }
+    $script:refreshTimer.Interval = [TimeSpan]::FromMilliseconds($ms)
+    $script:refreshTimer.Stop()
+    $script:refreshTimer.Start()
+  } catch { }
+}
+
+# 固定位置：紧凑行不再拖动。单击只切换展开/固定，位置始终由 Set-DefaultPosition 统一摆放。
+$CompactRow.Add_MouseLeftButtonUp({
+  param($s, $e)
+  try {
+    $script:pinned = -not $script:pinned
+    $BtnCollapse.Visibility = $(if ($script:pinned) { 'Visible' } else { 'Collapsed' })
+    if ($script:pinned) {
+      $hover.Stop()
+      $Expand.Visibility = 'Visible'; $CompactRow.Visibility = 'Collapsed'
+      $script:lastExpandRenderedSig = ''
+      try { Update-Island } catch { }
+    } else {
+      $Expand.Visibility = 'Collapsed'; $CompactRow.Visibility = 'Visible'
+    }
+    Center-Soon
+    $e.Handled = $true
+  } catch { }
+})
+$hover = New-Object System.Windows.Threading.DispatcherTimer
+$hover.Interval = [TimeSpan]::FromMilliseconds(700)
+$hover.Add_Tick({ $hover.Stop(); $Expand.Visibility = 'Visible'; $CompactRow.Visibility = 'Collapsed'; $script:lastExpandRenderedSig = ''; Center-Soon; try { Update-Island } catch { } })
+$Root.Add_MouseEnter({ if (-not $script:pinned) { $hover.Start() } })
+$Root.Add_MouseLeave({ $hover.Stop(); if (-not $script:pinned) { $Expand.Visibility = 'Collapsed'; $CompactRow.Visibility = 'Visible'; Center-Soon } })
+
+$BtnPause.Add_Click({
+  try {
+    $s = Get-Snapshot
+    $isPaused = ($s -and $s.paused) -or $script:pausedProbe
+    if ($isPaused) { $names = @('继续', '恢复', 'resume') } else { $names = @('暂停') }
+    $hit = Invoke-DshButton $names
+    if ($hit) {
+      $script:pausedProbe = -not $isPaused
+      $TaskText.Text = ('已点 ' + $hit)
+      Schedule-IslandRefresh 700
+    }
+    else { $TaskText.Text = ('没找到按钮: ' + ($names -join '/')) }
+  } catch { $TaskText.Text = ('暂停失败: ' + $_.Exception.Message) }
+  try { Collapse-Island } catch { }
+})
+
+$BtnStop.Add_Click({
+  try { $TaskText.Text = Stop-DshGeneration; Schedule-IslandRefresh 700 } catch { $TaskText.Text = ('打断失败: ' + $_.Exception.Message) }
+  try { Collapse-Island } catch { }
+})
+
+$BtnFocus.Add_Click({
+  try { [void](Activate-DshWindow) } catch { }
+  try { Collapse-Island } catch { }
+})
+$BtnFocusIdle.Add_Click({
+  try { [void](Activate-DshWindow) } catch { }
+  try { Collapse-Island } catch { }
+})
+$BtnCollapse.Add_Click({
+  try { Collapse-Island } catch { }
+})
+$BtnFollow.Add_Click({
+  try {
+    Set-IslandSelectionMode 'auto' ''
+    Reset-IslandRender
+    try { Update-Island } catch { }
+  } catch { }
+})
+
+$timer = New-Object System.Windows.Threading.DispatcherTimer
+$timerMs = 2000
+if ($env:DSH_ISLAND_INTERVAL_MS) { try { $timerMs = [int]$env:DSH_ISLAND_INTERVAL_MS } catch { } }
+$timerMs = [Math]::Max(500, [Math]::Min(10000, $timerMs))
+$timer.Interval = [TimeSpan]::FromMilliseconds($timerMs)
+$timer.Add_Tick({ Update-Island })
+$win.Add_Closed({ try { $timer.Stop(); if ($null -ne $script:refreshTimer) { $script:refreshTimer.Stop() }; [CacheSignal]::Stop() } catch { } })
+
+$AccentDot.Opacity = 0.92
+
+function Get-WinWidthDip {
+  if ($null -eq $script:winWidthKey) { $script:winWidthKey = ''; $script:winWidthValue = 0.0; $script:winDpiH = [IntPtr]::Zero; $script:winDpiVal = 96.0 }
+  try {
+    $h = [System.Windows.Interop.WindowInteropHelper]::new($win).Handle
+    if ($h -ne [IntPtr]::Zero) {
+      if ($h -ne $script:winDpiH) {
+        $d = 96.0
+        try { $dd = [W32]::GetDpiForWindow($h); if ($dd -gt 0) { $d = [double]$dd } } catch { }
+        $script:winDpiH = $h; $script:winDpiVal = $d
+      } else { $d = $script:winDpiVal }
+      $key = ([string]$win.ActualWidth) + '|' + ([string]$ScaleTf.ScaleX) + '|' + $d
+      if ($key -eq $script:winWidthKey -and $script:winWidthValue -gt 0) { return $script:winWidthValue }
+      $r = New-Object 'W32+RECT'
+      [void][W32]::GetWindowRect($h, [ref]$r)
+      $wpx = $r.Right - $r.Left
+      if ($wpx -gt 0) {
+        $val = $wpx / ($d / 96.0)
+        $script:winWidthKey = $key; $script:winWidthValue = $val
+        return $val
+      }
+    }
+  } catch { }
+  return $win.ActualWidth
+}
+
+function Center-Horizontal {
+  if ($null -eq $script:anchorCx) { return }
+  $win.Left = [double]$script:anchorCx - (Get-WinWidthDip) / 2
+}
+
+function Center-Soon {
+  try { $win.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::Render, [Action]{ Center-Horizontal }) | Out-Null } catch { }
+}
+function Clamp-IslandToScreen {
+  try {
+    $w = Get-WinWidthDip; if ($w -le 0) { $w = $win.ActualWidth }
+    $hh = $win.ActualHeight; if ($hh -le 0) { $hh = 100 }
+    $vl = [System.Windows.SystemParameters]::VirtualScreenLeft
+    $vt = [System.Windows.SystemParameters]::VirtualScreenTop
+    $vw = [System.Windows.SystemParameters]::VirtualScreenWidth
+    $vh = [System.Windows.SystemParameters]::VirtualScreenHeight
+    $win.Left = [math]::Max($vl - $w + 40, [math]::Min([double]$win.Left, $vl + $vw - 40))
+    $win.Top = [math]::Max($vt - $hh + 40, [math]::Min([double]$win.Top, $vt + $vh - 40))
+  } catch { }
+}
+function Hide-IslandWindow {
+  try {
+    if ($null -eq $script:hiddenLeft) { $script:hiddenLeft = $win.Left; $script:hiddenTop = $win.Top }
+    $win.Left = -20000
+    $win.Top = -20000
+  } catch { Write-IslandDebug ('hidePosError=' + $_.Exception.Message) }
+}
+function Show-IslandWindow {
+  try {
+    if ($null -ne $script:hiddenLeft) { $win.Left = [double]$script:hiddenLeft; $win.Top = [double]$script:hiddenTop; $script:hiddenLeft = $null; $script:hiddenTop = $null }
+    Clamp-IslandToScreen
+    if (-not $win.IsVisible) { $win.Show() }
+    Center-Soon
+  } catch { Write-IslandDebug ('showPosError=' + $_.Exception.Message) }
+}
+
+function Set-DefaultPosition {
+  $win.UpdateLayout()
+  $wa = [System.Windows.SystemParameters]::WorkArea
+  # 当前产品需求：始终固定在屏幕顶部水平中央，不再读取或切换其它位置。
+  $script:anchorCx = $wa.Left + $wa.Width / 2
+  $win.Top = $wa.Top + 10
+  Center-Horizontal
+}
+
+$win.Add_SizeChanged({
+  Center-Soon
+})
+
+$script:positioned = $false
+$win.Add_Loaded({
+  try {
+    $h = [System.Windows.Interop.WindowInteropHelper]::new($win).Handle
+    if ($h -ne [IntPtr]::Zero) {
+      if (-not [W32]::MakeToolWindow($h)) { Write-IslandDebug 'toolwindow: style set returned false' }
+    }
+  } catch { Write-IslandDebug ('toolwindow: ' + $_.Exception.Message) }
+  # 固定位置：忽略历史 pos.json，始终按屏幕顶部水平中央摆放。
+  Set-DefaultPosition
+  Clamp-IslandToScreen
+  if ($env:DSH_ISLAND_NO_TIMER -ne '1') {
+    try { Update-Island } catch { }
+    $timer.Start()
+  }
+})
+$win.Add_ContentRendered({
+  if (-not $script:positioned) {
+    $script:positioned = $true
+    if ($null -eq $script:anchorCx) { Set-DefaultPosition } else { Center-Horizontal }
+  }
+  try {
+    if ($script:islandHidden -and $script:prevForeground -ne [IntPtr]::Zero) {
+      $hSelf = [System.Windows.Interop.WindowInteropHelper]::new($win).Handle
+      if ($hSelf -ne [IntPtr]::Zero -and [W32]::GetForegroundWindow() -eq $hSelf) { [void][W32]::SetForegroundWindow($script:prevForeground) }
+    }
+  } catch { }
+})
+
+if ($UiSmoke) {
+  try {
+    $fake = [pscustomobject]@{ id = 'ui-smoke'; title = 'UI 测试会话'; active = $true; paused = $false; selected = $true }
+    Add-SessionRow $SessionList $fake
+    if ($SessionList.Children.Count -eq 1 -and $null -ne $SessionBadge -and $null -ne $BtnFollow) { 'UI_SMOKE_OK'; exit 0 }
+    'UI_SMOKE_FAIL'; exit 1
+  } catch { 'UI_SMOKE_ERROR ' + $_.Exception.Message; exit 1 }
+}
+if ($Smoke) { $snap2 = Get-Snapshot; $snap2 | ConvertTo-Json -Compress; exit }
+$script:prevForeground = [W32]::GetForegroundWindow()
+Write-IslandDebug ('showdialog enter pid=' + $PID)
+try { [void]$win.ShowDialog() } catch { Write-IslandDebug ('showdialogError=' + $_.Exception.ToString()) } finally { Write-IslandDebug ('showdialog exit pid=' + $PID); try { $mutex.ReleaseMutex() } catch { } }

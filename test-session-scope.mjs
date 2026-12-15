@@ -1,0 +1,96 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const source = path.dirname(fileURLToPath(import.meta.url));
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-island-scope-'));
+const cacheDir = path.join(root, 'sessions');
+const stateDir = path.join(root, 'state');
+fs.mkdirSync(cacheDir, { recursive: true });
+fs.mkdirSync(stateDir, { recursive: true });
+
+const session = (title, snapshot) => ({
+  record: {
+    rows: {
+      title: title ? { val: title } : undefined,
+      titleSnapshot: snapshot ? { val: { title: snapshot } } : undefined,
+      sessionListMetadata: { val: { lastPromptAt: 1700000000000 } },
+      thinkingLog: { val: { turnWork: false, idle: true } },
+      sessionStats: { val: {} },
+      deepPtcTask: { val: { paused: false } },
+    },
+  },
+});
+
+const files = [
+  ['session-aaaa1111-1111-1111-1111-111111111111.json', session('C盘清理与整理', '')],
+  ['session-bbbb2222-2222-2222-2222-222222222222.json', session('', '旧标题回退')],
+  ['session-cccc3333-3333-3333-3333-333333333333.json', session('已归档会话', '')],
+];
+for (const [name, body] of files) fs.writeFileSync(path.join(cacheDir, name), JSON.stringify(body), 'utf8');
+
+const workspace = {
+  unit: 'workspace',
+  global: {
+    defaultWorkspaceId: 'workspace-test',
+    archivedSessionIds: ['session-cccc3333-3333-3333-3333-333333333333'],
+  },
+  tables: {
+    workspaces: {
+      'workspace-test': {
+        path: 'D:\\test\\workspace',
+        title: '测试工作区',
+        sessionIds: [
+          'session-aaaa1111-1111-1111-1111-111111111111',
+          'session-bbbb2222-2222-2222-2222-222222222222',
+          'session-cccc3333-3333-3333-3333-333333333333',
+        ],
+      },
+    },
+  },
+};
+const workspaceFile = path.join(root, 'workspace.json');
+fs.writeFileSync(workspaceFile, JSON.stringify(workspace), 'utf8');
+
+const psQuote = (value) => "'" + String(value).replaceAll("'", "''") + "'";
+const harness = [
+  "$ErrorActionPreference = 'Stop'",
+  '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+  '$OutputEncoding = [System.Text.Encoding]::UTF8',
+  `$script:CacheDir = ${psQuote(cacheDir)}`,
+  `$script:IslandWorkspaceFile = ${psQuote(workspaceFile)}`,
+  `$script:IslandSelectionFile = ${psQuote(path.join(stateDir, 'sessions.json'))}`,
+  '$script:IslandSessionCache = @{}',
+  `. ${psQuote(path.join(source, 'island', 'DshIslandSessions.ps1'))}`,
+  '$list = @(Get-IslandSessionRegistry -Force)',
+  '$view = Get-IslandSessionView $null',
+  '$o = [pscustomobject]@{ count = @($list).Count; ids = @($list | ForEach-Object { $_.Id }); titles = @($list | ForEach-Object { $_.Title }); viewCount = $view.Count; viewItems = @($view.Items | ForEach-Object { [pscustomobject]@{ id = $_.id; title = $_.title } }) }',
+  '$o | ConvertTo-Json -Depth 8',
+].join('\n');
+const harnessFile = path.join(root, 'run-scope.ps1');
+fs.writeFileSync(harnessFile, harness, 'utf8');
+
+const pwsh = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe';
+const checks = {};
+try {
+  const out = execFileSync(pwsh, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', harnessFile], {
+    encoding: 'utf8', windowsHide: true, timeout: 30000,
+  });
+  const result = JSON.parse(out.replace(/^\uFEFF/, ''));
+  if (process.env.DSH_TEST_VERBOSE === '1') console.log(JSON.stringify(result));
+  checks.onlyCurrentWorkspace = result.count === 2;
+  checks.archivedExcluded = !result.ids.includes('cccc3333-3333-3333-3333-333333333333');
+  checks.liveTitle = result.titles.includes('C盘清理与整理');
+  checks.snapshotFallback = result.titles.includes('旧标题回退');
+  checks.viewAtMostSix = result.viewCount === 2;
+  checks.all = Object.values(checks).every(Boolean);
+} catch (error) {
+  checks.error = String(error?.stack || error);
+  checks.all = false;
+} finally {
+  try { fs.rmSync(root, { recursive: true, force: true }); } catch {}
+}
+console.log(JSON.stringify(checks, null, 2));
+process.exit(checks.all ? 0 : 1);

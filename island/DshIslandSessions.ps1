@@ -1,0 +1,543 @@
+# DshIslandSessions.ps1 - multi-session registry and sticky selection for DshIsland
+# Uses $script:CacheDir and $script:IslandSelectionFile from DshIsland.ps1.
+
+$script:IslandSessionScanSeconds = 5
+$script:IslandSessionStickySeconds = 15
+$script:IslandSessionMaxFiles = 120
+$script:IslandSessionActiveMaxSeconds = 1800
+$script:IslandSessionCache = @{}
+$script:IslandSessions = @()
+$script:IslandSessionScanAt = [DateTime]::MinValue
+$script:IslandSelectionMode = 'auto'
+$script:IslandPinnedSessionId = $null
+if (-not $script:IslandSelectionFile) { $script:IslandSelectionFile = Join-Path $StateDir 'sessions.json' }
+if (-not $script:IslandWorkspaceFile) {
+  $home = if ($script:DshHome) { $script:DshHome } elseif ($env:DSH_HOME) { $env:DSH_HOME } else { 'D:/dsh-data' }
+  $script:IslandWorkspaceFile = Join-Path $home 'storages/workspace.json'
+}
+$script:IslandWorkspaceCache = $null
+$script:IslandWorkspaceCacheTicks = [long]0
+
+function Update-SnapshotTimeState($snap, $selected) {
+  if ($null -eq $snap) { return }
+  $active = if ($null -ne $selected) { [bool]$selected.Active } else { $true }
+  if ($snap.turnWork -and -not $active) {
+    $snap.idle = $true
+    $snap.state = '空闲'
+    $snap.color = '#64D2FF'
+    $snap.narr = '空闲'
+  }
+  $snap.hasTask = (($snap.total -gt 0) -and ((-not $snap.idle) -or $snap.paused))
+}
+
+function Get-IslandCompletionState {
+  param(
+    [bool]$PreviousActive, [int]$PreviousDone, [int]$PreviousTotal,
+    [bool]$CurrentActive, [int]$CurrentDone, [int]$CurrentTotal,
+    [bool]$Paused, [long]$NowMs, [long]$Until,
+    [string]$PreviousSessionId = '', [string]$CurrentSessionId = ''
+  )
+  # 完成提示属于某个会话。切换会话后上一会话的完成状态不能泄漏到当前会话。
+  if ($PreviousSessionId -and $CurrentSessionId -and $PreviousSessionId -ne $CurrentSessionId) {
+    $PreviousActive = $false
+    $PreviousDone = 0
+    $PreviousTotal = 0
+    $Until = 0
+  }
+  $completedByPrevious = ($PreviousActive -and (-not $CurrentActive) -and ($PreviousTotal -gt 0) -and ($PreviousDone -ge $PreviousTotal))
+  $completedNow = ($PreviousActive -and (-not $Paused) -and ($CurrentTotal -gt 0) -and ($CurrentDone -ge $CurrentTotal) -and ((($PreviousDone -lt $PreviousTotal)) -or (-not $CurrentActive)))
+  $newUntil = $Until
+  if (-not $Paused -and ($completedByPrevious -or $completedNow)) { $newUntil = $NowMs + 5000 }
+  $show = (($newUntil -gt $NowMs) -and (-not $Paused) -and (-not $CurrentActive))
+  return [pscustomobject]@{ CompletionUntil = $newUntil; Show = $show }
+}
+
+function Get-IslandSessionId([string]$path) {
+  $n = [IO.Path]::GetFileNameWithoutExtension($path)
+  if ($n.StartsWith('session-', [StringComparison]::OrdinalIgnoreCase)) { $n = $n.Substring(8) }
+  return $n
+}
+
+function Test-IslandSessionActive([bool]$turnWork, [int]$openStep, [DateTime]$mtimeUtc) {
+  # turnWork 是明确的“本轮仍在跑”信号，但也要防止崩溃或残留投影造成永久活跃。
+  # 长工具调用期间投影可能几十秒不写文件，因此给 turnWork 一个较宽的最大活跃时间。
+  $age = ([DateTime]::UtcNow - $mtimeUtc).TotalSeconds
+  if ($turnWork) { return ($age -le $script:IslandSessionActiveMaxSeconds) }
+  if ($openStep -le 0) { return $false }
+  return ($age -le 30)
+}
+
+function Get-IslandJsonProperty($element, [string]$name) {
+  if ($null -eq $element) { return $null }
+  try { return $element.GetProperty($name) } catch { return $null }
+}
+
+function Get-IslandJsonString($element) {
+  if ($null -eq $element) { return '' }
+  try {
+    if ($element.ValueKind -eq [System.Text.Json.JsonValueKind]::String) { return [string]$element.GetString() }
+    if ($element.ValueKind -eq [System.Text.Json.JsonValueKind]::Number) { return [string]$element.GetRawText() }
+    if ($element.ValueKind -eq [System.Text.Json.JsonValueKind]::True) { return 'True' }
+    if ($element.ValueKind -eq [System.Text.Json.JsonValueKind]::False) { return 'False' }
+  } catch { }
+  return ''
+}
+
+function Get-IslandJsonInt($element) {
+  if ($null -eq $element) { return 0 }
+  try {
+    if ($element.ValueKind -eq [System.Text.Json.JsonValueKind]::Number) { return [int]$element.GetInt64() }
+    if ($element.ValueKind -eq [System.Text.Json.JsonValueKind]::String) { return [int]$element.GetString() }
+  } catch { }
+  return 0
+}
+
+function Get-IslandJsonDouble($element) {
+  if ($null -eq $element) { return 0.0 }
+  try {
+    if ($element.ValueKind -eq [System.Text.Json.JsonValueKind]::Number) { return [double]$element.GetDouble() }
+    if ($element.ValueKind -eq [System.Text.Json.JsonValueKind]::String) { return [double]$element.GetString() }
+  } catch { }
+  return 0.0
+}
+
+function Get-IslandJsonBool($element) {
+  if ($null -eq $element) { return $false }
+  try {
+    if ($element.ValueKind -eq [System.Text.Json.JsonValueKind]::True) { return $true }
+    if ($element.ValueKind -eq [System.Text.Json.JsonValueKind]::False) { return $false }
+  } catch { }
+  return $false
+}
+
+function ConvertTo-IslandThinkingLines($element) {
+  $list = [System.Collections.Generic.List[object]]::new()
+  if ($null -eq $element) { return @() }
+  try {
+    if ($element.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) {
+      foreach ($line in $element.EnumerateArray()) {
+        $list.Add([pscustomobject]@{
+          text = (Get-IslandJsonString (Get-IslandJsonProperty $line 'text'))
+          internal = (Get-IslandJsonBool (Get-IslandJsonProperty $line 'internal'))
+          turn = (Get-IslandJsonInt (Get-IslandJsonProperty $line 'turn'))
+        })
+      }
+    }
+  } catch { }
+  return $list.ToArray()
+}
+
+function ConvertTo-IslandTaskVersions($element) {
+  # 灵动岛只渲染最后一版任务；历史版本不参与显示，构造全部版本会浪费对象分配。
+  $versions = @()
+  if ($null -eq $element) { return @() }
+  try {
+    if ($element.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) {
+      $last = $null
+      $hasLast = $false
+      foreach ($version in $element.EnumerateArray()) { $last = $version; $hasLast = $true }
+      if ($hasLast) {
+        $items = @()
+        $itemsEl = Get-IslandJsonProperty $last 'items'
+        if ($null -ne $itemsEl -and $itemsEl.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) {
+          foreach ($item in $itemsEl.EnumerateArray()) {
+            $items += [pscustomobject]@{
+              id = (Get-IslandJsonString (Get-IslandJsonProperty $item 'id'))
+              section = (Get-IslandJsonString (Get-IslandJsonProperty $item 'section'))
+              text = (Get-IslandJsonString (Get-IslandJsonProperty $item 'text'))
+              inferred = (Get-IslandJsonBool (Get-IslandJsonProperty $item 'inferred'))
+            }
+          }
+        }
+        $versions = @([pscustomobject]@{ v = (Get-IslandJsonInt (Get-IslandJsonProperty $last 'v')); items = $items })
+      }
+    }
+  } catch { }
+  return $versions
+}
+
+function ConvertTo-IslandJsonFlags($element) {
+  $flags = [pscustomobject]@{}
+  if ($null -eq $element) { return $flags }
+  try {
+    if ($element.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+      foreach ($prop in $element.EnumerateObject()) {
+        $flags | Add-Member -NotePropertyName $prop.Name -NotePropertyValue (Get-IslandJsonString $prop.Value) -Force
+      }
+    }
+  } catch { }
+  return $flags
+}
+
+function ConvertTo-IslandContextDays($element, [string]$OnlyKey = '') {
+  # Get-Snapshot 只读取今天的统计；给 OnlyKey 时跳过多余日期的对象构造。
+  $days = [pscustomobject]@{}
+  if ($null -eq $element) { return $days }
+  try {
+    if ($element.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+      foreach ($prop in $element.EnumerateObject()) {
+        if ($OnlyKey -and $prop.Name -ne $OnlyKey) { continue }
+        $day = $prop.Value
+        $days | Add-Member -NotePropertyName $prop.Name -NotePropertyValue ([pscustomobject]@{
+          turns = (Get-IslandJsonInt (Get-IslandJsonProperty $day 'turns'))
+          toolCalls = (Get-IslandJsonInt (Get-IslandJsonProperty $day 'toolCalls'))
+          tokens = (Get-IslandJsonDouble (Get-IslandJsonProperty $day 'tokens'))
+          wallMs = (Get-IslandJsonDouble (Get-IslandJsonProperty $day 'wallMs'))
+        }) -Force
+      }
+    }
+  } catch { }
+  return $days
+}
+
+function Read-IslandSessionRows([string]$path) {
+  $doc = $null
+  $stream = $null
+  try {
+    # 直接解析文件流，避免先把 2MB JSON 读成字符串再解析，减少一次大对象分配。
+    $stream = [IO.File]::OpenRead($path)
+    $doc = [System.Text.Json.JsonDocument]::Parse($stream)
+    $rowsEl = Get-IslandJsonProperty (Get-IslandJsonProperty $doc.RootElement 'record') 'rows'
+    if ($null -eq $rowsEl) { return $null }
+
+    $tlEl = Get-IslandJsonProperty $rowsEl 'thinkingLog'
+    $tlValEl = Get-IslandJsonProperty $tlEl 'val'
+    $tl = $null
+    if ($null -ne $tlValEl) {
+      $tl = [pscustomobject]@{
+        turnCursor = (Get-IslandJsonInt (Get-IslandJsonProperty $tlValEl 'turnCursor'))
+        turnWork = (Get-IslandJsonBool (Get-IslandJsonProperty $tlValEl 'turnWork'))
+        idle = (Get-IslandJsonBool (Get-IslandJsonProperty $tlValEl 'idle'))
+        turnStartedAt = (Get-IslandJsonDouble (Get-IslandJsonProperty $tlValEl 'turnStartedAt'))
+        lines = (ConvertTo-IslandThinkingLines (Get-IslandJsonProperty $tlValEl 'lines'))
+      }
+    }
+
+    $dtEl = Get-IslandJsonProperty $rowsEl 'deepPtcTask'
+    $dtValEl = Get-IslandJsonProperty $dtEl 'val'
+    $dt = $null
+    if ($null -ne $dtValEl) {
+      $dt = [pscustomobject]@{
+        versions = (ConvertTo-IslandTaskVersions (Get-IslandJsonProperty $dtValEl 'versions'))
+        paused = (Get-IslandJsonBool (Get-IslandJsonProperty $dtValEl 'paused'))
+        progress = (ConvertTo-IslandJsonFlags (Get-IslandJsonProperty $dtValEl 'progress'))
+      }
+    }
+
+    $taskEl = Get-IslandJsonProperty $rowsEl 'sessionStats'
+    $taskValEl = Get-IslandJsonProperty $taskEl 'val'
+    $task = $null
+    if ($null -ne $taskValEl) {
+      $openEl = Get-IslandJsonProperty $taskValEl 'openStep'
+      $task = [pscustomobject]@{
+        steps = (Get-IslandJsonInt (Get-IslandJsonProperty $taskValEl 'steps'))
+        openStep = if ($null -ne $openEl) { [pscustomobject]@{ step = (Get-IslandJsonInt (Get-IslandJsonProperty $openEl 'step')) } } else { $null }
+      }
+    }
+
+    $cpEl = Get-IslandJsonProperty $rowsEl 'contextPressure'
+    $cpValEl = Get-IslandJsonProperty $cpEl 'val'
+    $cp = $null
+    if ($null -ne $cpValEl) {
+      $cp = [pscustomobject]@{
+        surfaceTokens = (Get-IslandJsonDouble (Get-IslandJsonProperty $cpValEl 'surfaceTokens'))
+        pressureTokens = (Get-IslandJsonDouble (Get-IslandJsonProperty $cpValEl 'pressureTokens'))
+        contextWindow = (Get-IslandJsonDouble (Get-IslandJsonProperty $cpValEl 'contextWindow'))
+      }
+    }
+
+    $msEl = Get-IslandJsonProperty $rowsEl 'modelSelection'
+    $msValEl = Get-IslandJsonProperty $msEl 'val'
+    $lastUsedEl = Get-IslandJsonProperty $msValEl 'lastUsed'
+    $ms = if ($null -ne $lastUsedEl) { [pscustomobject]@{ lastUsed = [pscustomobject]@{ model = (Get-IslandJsonString (Get-IslandJsonProperty $lastUsedEl 'model')) } } } else { $null }
+
+    $caEl = Get-IslandJsonProperty $rowsEl 'contextActivity'
+    $caValEl = Get-IslandJsonProperty $caEl 'val'
+    $todayKey = (Get-Date).ToString('yyyy-MM-dd')
+    $ca = if ($null -ne $caValEl) { [pscustomobject]@{ days = (ConvertTo-IslandContextDays (Get-IslandJsonProperty $caValEl 'days') $todayKey) } } else { $null }
+
+    return [pscustomobject]@{
+      thinkingLog = [pscustomobject]@{ val = $tl }
+      deepPtcTask = [pscustomobject]@{ val = $dt }
+      sessionStats = [pscustomobject]@{ val = $task }
+      contextPressure = [pscustomobject]@{ val = $cp }
+      modelSelection = [pscustomobject]@{ val = $ms }
+      title = [pscustomobject]@{ val = (Get-IslandJsonString (Get-IslandJsonProperty (Get-IslandJsonProperty $rowsEl 'title') 'val')) }
+      titleSnapshot = [pscustomobject]@{ val = [pscustomobject]@{ title = (Get-IslandJsonString (Get-IslandJsonProperty (Get-IslandJsonProperty (Get-IslandJsonProperty $rowsEl 'titleSnapshot') 'val') 'title')) } }
+      sessionListMetadata = [pscustomobject]@{ val = [pscustomobject]@{ lastPromptAt = (Get-IslandJsonDouble (Get-IslandJsonProperty (Get-IslandJsonProperty (Get-IslandJsonProperty $rowsEl 'sessionListMetadata') 'val') 'lastPromptAt')) } }
+      contextActivity = [pscustomobject]@{ val = $ca }
+    }
+  } catch {
+    return $null
+  } finally {
+    if ($null -ne $doc) { $doc.Dispose() }
+    if ($null -ne $stream) { $stream.Dispose() }
+  }
+}
+
+function Read-IslandSessionSummaryRows([string]$path) {
+  # 目录扫描只需要标题、活跃标记、暂停和当前步骤；不构造时间轴行、任务明细和今日统计。
+  $doc = $null
+  $stream = $null
+  try {
+    $stream = [IO.File]::OpenRead($path)
+    $doc = [System.Text.Json.JsonDocument]::Parse($stream)
+    $rowsEl = Get-IslandJsonProperty (Get-IslandJsonProperty $doc.RootElement 'record') 'rows'
+    if ($null -eq $rowsEl) { return $null }
+
+    $tlEl = Get-IslandJsonProperty $rowsEl 'thinkingLog'
+    $tlValEl = Get-IslandJsonProperty $tlEl 'val'
+    $turnWork = $false
+    $idle = $true
+    if ($null -ne $tlValEl) {
+      $turnWork = Get-IslandJsonBool (Get-IslandJsonProperty $tlValEl 'turnWork')
+      $idle = Get-IslandJsonBool (Get-IslandJsonProperty $tlValEl 'idle')
+    }
+
+    $dtEl = Get-IslandJsonProperty $rowsEl 'deepPtcTask'
+    $dtValEl = Get-IslandJsonProperty $dtEl 'val'
+    $paused = $false
+    if ($null -ne $dtValEl) { $paused = Get-IslandJsonBool (Get-IslandJsonProperty $dtValEl 'paused') }
+
+    $taskEl = Get-IslandJsonProperty $rowsEl 'sessionStats'
+    $taskValEl = Get-IslandJsonProperty $taskEl 'val'
+    $openStep = 0
+    if ($null -ne $taskValEl) {
+      $openEl = Get-IslandJsonProperty $taskValEl 'openStep'
+      if ($null -ne $openEl) { $openStep = Get-IslandJsonInt (Get-IslandJsonProperty $openEl 'step') }
+    }
+
+    $title = Get-IslandJsonString (Get-IslandJsonProperty (Get-IslandJsonProperty $rowsEl 'title') 'val')
+    $titleSnapshot = Get-IslandJsonString (Get-IslandJsonProperty (Get-IslandJsonProperty (Get-IslandJsonProperty $rowsEl 'titleSnapshot') 'val') 'title')
+    $lastPromptAt = Get-IslandJsonDouble (Get-IslandJsonProperty (Get-IslandJsonProperty (Get-IslandJsonProperty $rowsEl 'sessionListMetadata') 'val') 'lastPromptAt')
+
+    return [pscustomobject]@{
+      thinkingLog = [pscustomobject]@{ val = [pscustomobject]@{ turnWork = $turnWork; idle = $idle } }
+      deepPtcTask = [pscustomobject]@{ val = [pscustomobject]@{ paused = $paused } }
+      sessionStats = [pscustomobject]@{ val = [pscustomobject]@{ openStep = [pscustomobject]@{ step = $openStep } } }
+      title = [pscustomobject]@{ val = $title }
+      titleSnapshot = [pscustomobject]@{ val = [pscustomobject]@{ title = $titleSnapshot } }
+      sessionListMetadata = [pscustomobject]@{ val = [pscustomobject]@{ lastPromptAt = $lastPromptAt } }
+    }
+  } catch {
+    return $null
+  } finally {
+    if ($null -ne $doc) { $doc.Dispose() }
+    if ($null -ne $stream) { $stream.Dispose() }
+  }
+}
+
+function Read-IslandSessionSummary([string]$path) {
+  try {
+    $fi = [IO.FileInfo]::new($path)
+    $mt = $fi.LastWriteTimeUtc
+    $mtTicks = $mt.Ticks
+  } catch { return $null }
+  $cached = $script:IslandSessionCache[$path]
+  if ($null -ne $cached -and $cached.MtimeTicks -eq $mtTicks) {
+    # 文件没变时仍要按当前时间重算 Active，否则缓存会把 openStep 的活动状态永久冻结。
+    $cached.Active = (Test-IslandSessionActive $cached.TurnWork $cached.OpenStep $cached.MtimeUtc)
+    return $cached
+  }
+  try {
+    $rows = Read-IslandSessionSummaryRows $path
+    if ($null -eq $rows) { return $cached }
+  } catch { return $cached }
+  $id = Get-IslandSessionId $path
+  $title = ''
+  $lastPromptAt = 0.0
+  $turnWork = $false
+  $idle = $true
+  $openStep = 0
+  $paused = $false
+  try {
+    if ($rows.title -and $rows.title.val) { $title = [string]$rows.title.val }
+    if (-not $title -and $rows.titleSnapshot -and $rows.titleSnapshot.val -and $rows.titleSnapshot.val.title) { $title = [string]$rows.titleSnapshot.val.title }
+    if ($rows.sessionListMetadata -and $rows.sessionListMetadata.val -and $null -ne $rows.sessionListMetadata.val.lastPromptAt) { $lastPromptAt = [double]$rows.sessionListMetadata.val.lastPromptAt }
+    if ($rows.thinkingLog -and $rows.thinkingLog.val) {
+      $tl = $rows.thinkingLog.val
+      $turnWork = [bool]$tl.turnWork
+      $idle = [bool]$tl.idle
+    }
+    if ($rows.sessionStats -and $rows.sessionStats.val -and $rows.sessionStats.val.openStep -and $null -ne $rows.sessionStats.val.openStep.step) {
+      $openStep = [int]$rows.sessionStats.val.openStep.step
+    }
+    if ($rows.deepPtcTask -and $rows.deepPtcTask.val) { $paused = [bool]$rows.deepPtcTask.val.paused }
+  } catch { }
+  if (-not $title) { $title = '会话 ' + $id.Substring(0, [Math]::Min(8, $id.Length)) }
+  $active = Test-IslandSessionActive $turnWork $openStep $mt
+  $sortAt = [Math]::Max($lastPromptAt, ([DateTimeOffset]$mt).ToUnixTimeMilliseconds())
+  $entry = [pscustomobject]@{
+    Path = $path; Id = $id; Title = $title; LastPromptAt = $lastPromptAt;
+    MtimeUtc = $mt; MtimeTicks = $mtTicks; SortAt = $sortAt;
+    Active = $active; Paused = $paused; TurnWork = $turnWork; Idle = $idle; OpenStep = $openStep
+  }
+  $script:IslandSessionCache[$path] = $entry
+  return $entry
+}
+
+function Read-IslandWorkspaceScope {
+  # workspace.json 是 DSH 自己维护的工作区索引。只把当前默认工作区登记且未归档的
+  # 会话纳入灵动岛，避免把其它工作区或已归档会话的投影缓存也显示出来。
+  $result = [pscustomobject]@{
+    Loaded = $false
+    HasWorkspace = $false
+    File = $script:IslandWorkspaceFile
+    Path = $null
+    SessionIds = @{}
+    Archived = @{}
+  }
+  try {
+    if (-not $script:IslandWorkspaceFile -or -not (Test-Path -LiteralPath $script:IslandWorkspaceFile)) { return $result }
+    $fi = [IO.FileInfo]::new($script:IslandWorkspaceFile)
+    $ticks = $fi.LastWriteTimeUtc.Ticks
+    if ($null -ne $script:IslandWorkspaceCache -and $script:IslandWorkspaceCacheTicks -eq $ticks) { return $script:IslandWorkspaceCache }
+    $raw = [IO.File]::ReadAllText($script:IslandWorkspaceFile, [Text.Encoding]::UTF8)
+    $doc = $null
+    try {
+      $doc = [System.Text.Json.JsonDocument]::Parse($raw)
+      $root = $doc.RootElement
+      $g = Get-IslandJsonProperty $root 'global'
+      $archivedEl = Get-IslandJsonProperty $g 'archivedSessionIds'
+      if ($null -ne $archivedEl -and $archivedEl.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) {
+        foreach ($aidEl in $archivedEl.EnumerateArray()) {
+          $sid = Get-IslandJsonString $aidEl
+          if ($sid.StartsWith('session-', [StringComparison]::OrdinalIgnoreCase)) { $sid = $sid.Substring(8) }
+          if ($sid) { $result.Archived[$sid] = $true }
+        }
+      }
+      $gid = Get-IslandJsonString (Get-IslandJsonProperty $g 'defaultWorkspaceId')
+      $workspaces = Get-IslandJsonProperty (Get-IslandJsonProperty $root 'tables') 'workspaces'
+      $wsEl = $null
+      if ($gid) { $wsEl = Get-IslandJsonProperty $workspaces $gid }
+      if ($null -ne $wsEl -and $wsEl.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+        $result.HasWorkspace = $true
+        $result.Path = Get-IslandJsonString (Get-IslandJsonProperty $wsEl 'path')
+        $idsEl = Get-IslandJsonProperty $wsEl 'sessionIds'
+        if ($null -ne $idsEl -and $idsEl.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) {
+          foreach ($sidEl in $idsEl.EnumerateArray()) {
+            $sid = Get-IslandJsonString $sidEl
+            if ($sid.StartsWith('session-', [StringComparison]::OrdinalIgnoreCase)) { $sid = $sid.Substring(8) }
+            if ($sid -and -not $result.Archived.ContainsKey($sid)) { $result.SessionIds[$sid] = $true }
+          }
+        }
+        $result.Loaded = $true
+      }
+    } finally {
+      if ($null -ne $doc) { $doc.Dispose() }
+    }
+    $script:IslandWorkspaceCache = $result
+    $script:IslandWorkspaceCacheTicks = $ticks
+  } catch { }
+  return $result
+}
+
+function Get-IslandSessionRegistry([switch]$Force) {
+  $now = Get-Date
+  if (-not $Force -and $script:IslandSessions.Count -gt 0 -and (($now - $script:IslandSessionScanAt).TotalSeconds -lt $script:IslandSessionScanSeconds)) { return @($script:IslandSessions) }
+  $list = New-Object System.Collections.ArrayList
+  try {
+    $infos = New-Object System.Collections.ArrayList
+    foreach ($f in [IO.Directory]::EnumerateFiles($script:CacheDir, 'session-*.json')) {
+      try { [void]$infos.Add([IO.FileInfo]::new($f)) } catch { }
+    }
+    $ordered = @($infos | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First $script:IslandSessionMaxFiles)
+    if ($script:IslandPinnedSessionId) {
+      $pinned = @($infos | Where-Object { (Get-IslandSessionId $_.FullName) -eq $script:IslandPinnedSessionId } | Select-Object -First 1)
+      if ($pinned.Count -gt 0 -and -not ($ordered | Where-Object { $_.FullName -eq $pinned[0].FullName })) { $ordered += $pinned[0] }
+    }
+    $scope = Read-IslandWorkspaceScope
+    foreach ($fi in $ordered) {
+      if ($scope.HasWorkspace) {
+        $sid = Get-IslandSessionId $fi.FullName
+        if (-not $scope.SessionIds.ContainsKey($sid) -or $scope.Archived.ContainsKey($sid)) { continue }
+      }
+      $entry = Read-IslandSessionSummary $fi.FullName
+      if ($null -ne $entry) { [void]$list.Add($entry) }
+    }
+  } catch { }
+  $script:IslandSessions = @($list.ToArray())
+  $script:IslandSessionScanAt = $now
+  $alive = @{}
+  foreach ($e in $script:IslandSessions) { $alive[$e.Path] = $true }
+  $keys = @($script:IslandSessionCache.Keys)
+  foreach ($k in $keys) { if (-not $alive.ContainsKey($k)) { [void]$script:IslandSessionCache.Remove($k) } }
+  return @($script:IslandSessions)
+}
+
+function Read-IslandSelectionState {
+  $script:IslandSelectionMode = 'auto'
+  $script:IslandPinnedSessionId = $null
+  try {
+    if (Test-Path -LiteralPath $script:IslandSelectionFile) {
+      $j = Get-Content -LiteralPath $script:IslandSelectionFile -Raw -Encoding UTF8 | ConvertFrom-Json
+      if ($j.mode -eq 'pinned' -and $j.pinnedId) {
+        $script:IslandSelectionMode = 'pinned'
+        $script:IslandPinnedSessionId = [string]$j.pinnedId
+      }
+    }
+  } catch { }
+  return [pscustomobject]@{ Mode = $script:IslandSelectionMode; PinnedId = $script:IslandPinnedSessionId }
+}
+
+function Save-IslandSelectionState {
+  try {
+    $o = @{ v = 1; mode = $script:IslandSelectionMode; pinnedId = $script:IslandPinnedSessionId } | ConvertTo-Json
+    $tmp = $script:IslandSelectionFile + '.tmp'
+    Set-Content -LiteralPath $tmp -Value $o -Encoding UTF8
+    Move-Item -LiteralPath $tmp -Destination $script:IslandSelectionFile -Force
+  } catch { }
+}
+
+function Set-IslandSelectionMode([string]$Mode, [string]$PinnedId) {
+  if ($Mode -eq 'pinned') {
+    if (-not $PinnedId) { return }
+    $script:IslandSelectionMode = 'pinned'
+    $script:IslandPinnedSessionId = $PinnedId
+  } else {
+    $script:IslandSelectionMode = 'auto'
+    $script:IslandPinnedSessionId = $null
+  }
+  Save-IslandSelectionState
+}
+
+function Select-IslandSession {
+  $list = @(Get-IslandSessionRegistry)
+  if ($list.Count -eq 0) { return $null }
+  if ($script:IslandSelectionMode -eq 'pinned' -and $script:IslandPinnedSessionId) {
+    $p = @($list | Where-Object { $_.Id -eq $script:IslandPinnedSessionId } | Select-Object -First 1)
+    if ($p.Count -gt 0) { return $p[0] }
+    Set-IslandSelectionMode 'auto' ''
+  }
+  $cur = $null
+  if ($script:lastPath) { $cur = @($list | Where-Object { $_.Path -eq $script:lastPath } | Select-Object -First 1) }
+  $now = [DateTime]::UtcNow
+  $stickySeconds = $script:IslandSessionStickySeconds
+  if ($cur.Count -gt 0 -and $cur[0].TurnWork) { $stickySeconds = $script:IslandSessionActiveMaxSeconds }
+  if ($cur.Count -gt 0 -and ($cur[0].Active -and (($now - $cur[0].MtimeUtc).TotalSeconds -le $stickySeconds))) { return $cur[0] }
+  $active = @($list | Where-Object { $_.Active } | Sort-Object SortAt -Descending)
+  if ($active.Count -gt 0) { return $active[0] }
+  $latest = @($list | Sort-Object SortAt -Descending)
+  if ($latest.Count -gt 0) { return $latest[0] }
+  return $null
+}
+
+function Get-IslandSessionView([string]$SelectedId) {
+  $list = @(Get-IslandSessionRegistry)
+  $activeCount = @($list | Where-Object { $_.Active }).Count
+  $ordered = @($list | Sort-Object @{ Expression = 'Active'; Descending = $true }, @{ Expression = 'SortAt'; Descending = $true })
+  $top = @($ordered | Select-Object -First 6)
+  if ($SelectedId) {
+    $sel = @($ordered | Where-Object { $_.Id -eq $SelectedId } | Select-Object -First 1)
+    if ($sel.Count -gt 0 -and -not ($top | Where-Object { $_.Id -eq $SelectedId })) { $top += $sel[0] }
+  }
+  $items = @($top | ForEach-Object {
+    [pscustomobject]@{
+      id = $_.Id; title = $_.Title; active = $_.Active; paused = $_.Paused;
+      selected = ($_.Id -eq $SelectedId); ageSeconds = [int](([DateTime]::UtcNow - $_.MtimeUtc).TotalSeconds)
+    }
+  })
+  return [pscustomobject]@{ Count = $list.Count; ActiveCount = $activeCount; Items = $items }
+}
+
+Read-IslandSelectionState | Out-Null

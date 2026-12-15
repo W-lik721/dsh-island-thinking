@@ -1,0 +1,41 @@
+{
+  "name": "dsh-island-thinking",
+  "version": "1.4.0",
+  "private": true,
+  "type": "module",
+  "description": "Lifecycle-managed DshIsland desktop capsule plus the merged thinking-view: startup, watchdog restart, shutdown cleanup, master switch, background-only display, thinking tab/dock and shared thinking-view settings.",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "island/DshIsland.ps1",
+    "island/DshIslandSessions.ps1",
+    "island/deepseek.svg",
+    "thinking/thoughts.json",
+    "thinking/lib/projection.mjs",
+    "thinking/tools/collect_pending.mjs",
+    "thinking/tools/merge_thoughts.mjs"
+  ],
+  "engines": {
+    "node": ">=24",
+    "dsh": ">=0.2.2-rc.1"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": []
+    }
+  }
+}
