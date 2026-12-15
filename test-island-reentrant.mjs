@@ -12,6 +12,7 @@ const port = 50000 + Math.floor(Math.random() * 500);
 const pwsh = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe';
 process.env.APPDATA = appdata;
 process.env.DSH_ISLAND_SCRIPT = script;
+process.env.DSH_ISLAND_TEST_MODE = '1';
 process.env.DSH_ISLAND_CONTROL_PORT = String(port);
 process.env.DSH_ISLAND_SKIP_STALE = '1';
 process.env.DSH_ISLAND_WATCHDOG_MS = '800';

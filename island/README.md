@@ -25,10 +25,11 @@
 - **固定位置**：始终停在屏幕顶部水平中央（工作区顶边 +10 DIP），不读取 `pos.json` 的历史位置，也不允许拖动改位；缩放默认 1.0，整体比旧版 1.15 略小。
 - 背景 `#FF0B0B0F` 不透明，1px 半透明描边，圆角 20；固定顶部中央、缩放默认 1.0（市场设置里的 scale 会被压到不超过 1.0）；优先读取包内 `island/dsh-island.settings.json`，不存在时尝试 `D:/dsh-data/dsh-island/settings.json`，均缺失则用默认值，不依赖插件市场目录。
 
-## 设置面板与三个开关（v15）
+## 设置面板与四个开关（v15）
 - DSH 设置页的插件详情里新增「灵动岛 · 思考」设置卡（bundle `dsh-island-thinking`，设置卡注册在 `plugins.bundle.config` 插槽，key 为 `dsh-island-thinking`）。
-- 三个开关：**启用灵动岛**（关闭后立即结束灵动岛进程并记住；开启后重新拉起）、**仅在 DSH 处于后台时显示**（开启时 DSH 窗口可见且未被遮挡即视为前台，自动把窗口移到屏幕外；最小化、被其他窗口覆盖或切到其他应用时再恢复；关闭时始终可见）、**透明模式**（开启时背景半透明；切换后临时显示 5 秒）。新安装默认：启用=开，仅在后台显示=开，透明模式=开。
-- 设置持久化在 `%APPDATA%\DshIsland\settings.json`：`{"enabled":true,"backgroundOnly":true,"transparent":true}`；插件控制服务 `http://127.0.0.1:47913` 只监听回环，提供 `/state`、`/settings`、`/start`、`/stop`。
+- 四个开关：**启用灵动岛**（关闭后立即结束灵动岛进程并记住；开启后重新拉起）、**仅在 DSH 处于后台时显示**（开启时 DSH 窗口可见且未被遮挡即视为前台，自动把窗口移到屏幕外；最小化、被其他窗口覆盖或切到其他应用时再恢复；关闭时始终可见）、**透明模式**（开启时背景半透明；切换后临时显示 5 秒）、**鼠标穿透**（开启后窗口加 `WS_EX_TRANSPARENT`，点击落到下层窗口；按 `Ctrl+Alt+I` 可切回交互，再按一次恢复；冲突时依次回退 `Ctrl+Alt+Shift+I`、`Ctrl+Alt+Shift+U`）。新安装默认：启用=开，仅在后台显示=开，透明模式=开，鼠标穿透=关。
+- 设置持久化在 `%APPDATA%\DshIsland\settings.json`：`{"enabled":true,"backgroundOnly":true,"transparent":true,"clickThrough":false}`；插件控制服务 `http://127.0.0.1:47913` 只监听回环，提供 `/state`、`/settings`、`/start`、`/stop`。
+- 穿透热键优先由 `RegisterHotKey` 注册、`HwndSource` 的 `WM_HOTKEY` 处理；优先 `Ctrl+Alt+I`，若返回 1409 则回退 `Ctrl+Alt+Shift+I`，仍冲突再回退 `Ctrl+Alt+Shift+U`；三组都注册失败时每 120ms 轮询最后一组（`GetAsyncKeyState`，同时看按住位与“自上次以来按下过”位），并在调试日志记录实际组合；窗口关闭时注销，全部注册失败不影响启动。
 - 2026-12-13 实测：`backgroundOnly=true` 时 DSH 前台灵动岛窗口矩形 `top=-32768`（移出屏幕）；切到「设置」窗口 2.2s 后恢复为 `top=18`；切回 DSH 后再次 `top=-32768`。总开关关闭后实际岛进程计数 0，开启后恢复为 1。
 ## 暂停 / 继续
 点 `⏸ 暂停` 时，脚本用 UI Automation 在 DSH 窗口里查找任务条上的同名按钮并 Invoke（后台调用，不靠猜坐标）。暂停后按钮变为 `▶ 继续`，再点会查找「继续 / 恢复」并 Invoke。

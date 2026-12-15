@@ -86,7 +86,8 @@ window.__ModuleLoader__.load({
     const island = (() => {
     const React = require('react');
     const h = React.createElement;
-    const API = (typeof window !== 'undefined' && window.__DSH_ISLAND_CONTROL_API__) || 'http://127.0.0.1:47913';
+    // 控制服务固定回环端口；不要再从环境变量或 window 全局制造第二个真值。
+    const API = 'http://127.0.0.1:47913';
 
     const labelStyle = { fontSize: 13, fontWeight: 600, lineHeight: 1.45 };
     const hintStyle = { fontSize: 11.5, lineHeight: 1.5, opacity: 0.62, marginTop: 2 };
@@ -124,12 +125,6 @@ window.__ModuleLoader__.load({
     const ROW_CHOICES = sharedThinkStore.ROW_CHOICES;
     const thinkPrefs = sharedThinkStore.prefs;
     const thinkListeners = sharedThinkStore.listeners;
-    const THINK_PREFS_EVENT = sharedThinkStore.event;
-    const readThinkLS = sharedThinkStore.readBool;
-    const readThinkRowsLS = sharedThinkStore.readRows;
-    const addThinkWindowListener = sharedThinkStore.addWindowListener;
-    const notifyThink = sharedThinkStore.notify;
-    const adoptThink = sharedThinkStore.adopt;
     function setThink(which, value) { sharedThinkStore.set(which, value); }
 
     function SwitchRow({ label, hint, value, disabled, onChange }) {
@@ -185,6 +180,21 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => { void load(); }, []);
       React.useEffect(() => {
+        if (typeof window === 'undefined') return undefined;
+        const refresh = () => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+          void load();
+        };
+        const timer = setInterval(refresh, 3000);
+        window.addEventListener('focus', refresh);
+        if (typeof document !== 'undefined') document.addEventListener('visibilitychange', refresh);
+        return () => {
+          clearInterval(timer);
+          window.removeEventListener('focus', refresh);
+          if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', refresh);
+        };
+      }, []);
+      React.useEffect(() => {
         if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined;
         const listener = event => { if (event && event.detail) setData(event.detail); };
         window.addEventListener(ISLAND_STATE_EVENT, listener);
@@ -211,7 +221,7 @@ window.__ModuleLoader__.load({
         }
       };
 
-      const settings = data && data.settings ? data.settings : { enabled: true, backgroundOnly: true, transparent: true };
+      const settings = data && data.settings ? data.settings : { enabled: true, backgroundOnly: true, transparent: true, clickThrough: false };
       const running = Boolean(data && data.running);
 
       return h('div', { style: { display: 'flex', flexDirection: 'column', padding: '2px 0 4px' } },
@@ -231,6 +241,10 @@ window.__ModuleLoader__.load({
         h(SwitchRow, {
           label: '透明模式', hint: '开启时是半透明深色玻璃，关闭时回到不透明深色底；切换时胶囊会临时显示 5 秒，方便当场确认。',
           value: settings.transparent, disabled: busy, onChange: value => void update({ transparent: value }),
+        }),
+        h(SwitchRow, {
+          label: '鼠标穿透', hint: '开启后点击会落到下层窗口，岛上的按钮暂时点不到；按 Ctrl+Alt+I 可切回交互，冲突时依次回退 Ctrl+Alt+Shift+I、Ctrl+Alt+Shift+U。',
+          value: settings.clickThrough, disabled: busy, onChange: value => void update({ clickThrough: value }),
         }),
         h('div', { style: { marginTop: 16, paddingTop: 12, borderTop: '1px solid rgba(127,127,127,0.16)' } },
           h('div', { style: { fontSize: 12.5, fontWeight: 700, lineHeight: 1.5 } }, '思考视图'),
@@ -279,22 +293,6 @@ window.__ModuleLoader__.load({
       inject: ['slots'],
       apply(ctx) {
         const disposers = [];
-        const offPrefs = addThinkWindowListener(THINK_PREFS_EVENT, event => {
-          adoptThink(event && event.detail);
-          notifyThink();
-        });
-        if (typeof offPrefs === 'function') disposers.push(offPrefs);
-        const offStorage = addThinkWindowListener('storage', event => {
-          if (!event || typeof event.key !== 'string' || event.key.indexOf('dsh-thinking-view.') !== 0) return;
-          adoptThink({
-            showPanel: readThinkLS('dsh-thinking-view.showPanel', thinkPrefs.panel),
-            showDock: readThinkLS('dsh-thinking-view.showDock', thinkPrefs.dock),
-            showRaw: readThinkLS('dsh-thinking-view.showRaw', thinkPrefs.showRaw),
-            timelineRows: readThinkRowsLS(thinkPrefs.timelineRows),
-          });
-          notifyThink();
-        });
-        if (typeof offStorage === 'function') disposers.push(offStorage);
         const keepDisposer = dispose => { if (typeof dispose === 'function') disposers.push(dispose); };
         if (typeof ctx.effect === 'function') {
           ctx.effect(() => () => {
@@ -353,15 +351,6 @@ window.__ModuleLoader__.load({
       turnDivider: n => '第 ' + n + ' 轮',
       missingZh: n => '其中 ' + n + ' 段还没有中文（助手补过摘要后才会显示）',
       rawOff: '思考原文已在设置里关掉（设置 → 插件 → 思考视图）。',
-      settingsTitle: '思考视图',
-      rowsLabel: '时间轴行数',
-      rowsHint: '面板里「最近的动作与想法」最多显示多少行；按轮分组，太长会先挤掉动作行。',
-      rawSwitch: '显示思考原文',
-      rawHint: '关掉后只留旁白与时间轴，不显示每步的英文/中文原文卡片。',
-      panelSwitch: '显示「思考」标签页',
-      panelHint: '关掉后右侧不再出现「思考」标签页；输入框上方的旁白行由下面一项单独控制。',
-      dockSwitch: '输入框上方显示旁白行',
-      dockHint: '这一行还带着「⏸ 打断」按钮，点开才能给正在跑的这轮发话。',
       stats: (n, chars) => {
         const total = Number.isSafeInteger(n) ? n : 0;
         const c = typeof chars === 'number' && chars > 0 ? chars : 0;
@@ -377,7 +366,6 @@ window.__ModuleLoader__.load({
     const PREF_PANEL = sharedThinkStore.keys.panel;
     const PREF_DOCK = sharedThinkStore.keys.dock;
     const PREF_RAW = sharedThinkStore.keys.showRaw;
-    const PREF_ROWS = sharedThinkStore.keys.rows;
     const ROW_CHOICES = sharedThinkStore.ROW_CHOICES;
     const prefs = sharedThinkStore.prefs;
     const prefListeners = sharedThinkStore.listeners;
@@ -528,15 +516,12 @@ window.__ModuleLoader__.load({
       // 按轮分组：最新一轮在最上面，轮次变化处插一条分隔，才看得出哪条属于哪一轮
       const out = [];
       let lastTurn = null;
-      let shown = 0;
       for (const row of rows) {
         if (Number.isSafeInteger(row.turn) && row.turn !== 0 && row.turn !== lastTurn) {
           out.push({ kind: 'turn', turn: row.turn, at: row.at });
           lastTurn = row.turn;
         }
-        if (shown >= total) break;
         out.push(row);
-        shown += 1;
       }
       return out;
     }
@@ -670,8 +655,6 @@ window.__ModuleLoader__.load({
       const [text, setText] = React.useState('');
       const [sent, setSent] = React.useState(false);
       const [state, setState] = React.useState({ busy: false, message: '', ok: null });
-      const visible = prefs.dock;
-      if (!visible) return null;
 
       const narration = view && view.narration ? view.narration : null;
       const thoughts = thoughtsOf(view);
@@ -679,6 +662,7 @@ window.__ModuleLoader__.load({
       const idle = Boolean(view && view.idle === true);
       // 打断入口一轮只给一次：发送成功后本轮收起按钮，等这一轮结束（idle）再复位。
       React.useEffect(() => { if (idle) setSent(false); }, [idle]);
+      if (!prefs.dock) return null;
       // 宿主自起的后台记账轮（只有 mnemon_* 之类）：别把上一轮的「刚想到」挂上去，说「正在想…」即可
       const quiet = Boolean(view && view.quiet === true);
       // 宿主还在跑旧投影时 narration 可能残留上一轮的话，这一端再兜一次

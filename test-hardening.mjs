@@ -12,6 +12,7 @@ fs.writeFileSync(script, 'param([switch]$Smoke,[switch]$UiSmoke)\nStart-Sleep -S
 const port = 51000 + Math.floor(Math.random() * 400);
 process.env.APPDATA = appdata;
 process.env.DSH_ISLAND_SCRIPT = script;
+process.env.DSH_ISLAND_TEST_MODE = '1';
 process.env.DSH_ISLAND_CONTROL_PORT = String(port);
 process.env.DSH_ISLAND_SKIP_STALE = '1';
 process.env.DSH_ISLAND_WATCHDOG_MS = '10000';

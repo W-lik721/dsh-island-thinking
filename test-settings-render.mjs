@@ -4,7 +4,7 @@ const code = readFileSync('D:/Users/13115/Documents/deepseek-harness/default-wor
 let mod;
 let stateIndex = 0;
 const initial = [
-  { settings: { enabled: true, backgroundOnly: true, transparent: true }, running: true },
+  { settings: { enabled: true, backgroundOnly: true, transparent: true, clickThrough: false }, running: true },
   false,
   '',
 ];
@@ -56,6 +56,7 @@ const checks = [
   ['master switch', rendered.includes('启用灵动岛')],
   ['background switch', rendered.includes('仅在 DSH 处于后台时显示')],
   ['transparent switch', rendered.includes('透明模式')],
+  ['click-through switch', rendered.includes('鼠标穿透')],
   ['running badge', rendered.includes('运行中')],
   ['thinking section', rendered.includes('思考视图')],
   ['thinking panel switch', rendered.includes('显示「思考」标签页')],

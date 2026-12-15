@@ -1,5 +1,5 @@
 #Requires -Version 7
-param([switch]$Smoke, [switch]$UiSmoke)
+param([switch]$Smoke, [switch]$UiSmoke, [switch]$ClickThroughSmoke, [switch]$ClickThroughPollSmoke)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 Add-Type -AssemblyName System.Windows.Forms
@@ -20,9 +20,9 @@ $script:IslandSelectionFile = Join-Path $StateDir 'sessions.json'
 . (Join-Path $PSScriptRoot 'DshIslandSessions.ps1')
 
 $script:lastSettingsMtime = [long]0
-$script:lastGoodSettings = [pscustomobject]@{ enabled = $true; backgroundOnly = $true; transparent = $true; mtime = [long]0 }
+$script:lastGoodSettings = [pscustomobject]@{ enabled = $true; backgroundOnly = $true; transparent = $true; clickThrough = $false; mtime = [long]0 }
 function Read-IslandSettings {
-  $res = [pscustomobject]@{ enabled = $script:lastGoodSettings.enabled; backgroundOnly = $script:lastGoodSettings.backgroundOnly; transparent = $script:lastGoodSettings.transparent; mtime = $script:lastGoodSettings.mtime }
+  $res = [pscustomobject]@{ enabled = $script:lastGoodSettings.enabled; backgroundOnly = $script:lastGoodSettings.backgroundOnly; transparent = $script:lastGoodSettings.transparent; clickThrough = $script:lastGoodSettings.clickThrough; mtime = $script:lastGoodSettings.mtime }
   try {
     if (Test-Path -LiteralPath $SettingsFile) {
       $mtime = [long](Get-Item -LiteralPath $SettingsFile).LastWriteTimeUtc.Ticks
@@ -30,11 +30,13 @@ function Read-IslandSettings {
       $o = Get-Content -LiteralPath $SettingsFile -Raw -Encoding UTF8 | ConvertFrom-Json
       $res.mtime = $mtime
       $p = $o.PSObject.Properties['enabled']
-      if ($p -and $null -ne $p.Value) { $res.enabled = [bool]$p.Value }
+      if ($p -and ($p.Value -is [bool])) { $res.enabled = [bool]$p.Value }
       $q = $o.PSObject.Properties['backgroundOnly']
-      if ($q -and $null -ne $q.Value) { $res.backgroundOnly = [bool]$q.Value }
+      if ($q -and ($q.Value -is [bool])) { $res.backgroundOnly = [bool]$q.Value }
       $r = $o.PSObject.Properties['transparent']
-      if ($r -and $null -ne $r.Value) { $res.transparent = [bool]$r.Value }
+      if ($r -and ($r.Value -is [bool])) { $res.transparent = [bool]$r.Value }
+      $c = $o.PSObject.Properties['clickThrough']
+      if ($c -and ($c.Value -is [bool])) { $res.clickThrough = [bool]$c.Value }
       $script:lastSettingsMtime = $mtime
       $script:lastGoodSettings = $res
     }
@@ -42,7 +44,7 @@ function Read-IslandSettings {
   return $res
 }
 if (-not (Test-Path -LiteralPath $SettingsFile)) {
-  try { (@{ enabled = $true; backgroundOnly = $true; transparent = $true } | ConvertTo-Json) | Set-Content -LiteralPath $SettingsFile -Encoding UTF8 } catch { }
+  try { (@{ enabled = $true; backgroundOnly = $true; transparent = $true; clickThrough = $false } | ConvertTo-Json) | Set-Content -LiteralPath $SettingsFile -Encoding UTF8 } catch { }
 }
 $script:islandSettings = Read-IslandSettings
 $script:islandHidden = $false
@@ -63,11 +65,11 @@ function Write-IslandDebug([string]$msg) {
     Add-Content -LiteralPath $log -Value ((Get-Date).ToString('HH:mm:ss.fff') + ' ' + $msg) -Encoding UTF8
   } catch { }
 }
-if (-not $Smoke -and -not $UiSmoke -and -not $script:islandSettings.enabled) { exit }
+if (-not $Smoke -and -not $UiSmoke -and -not $ClickThroughSmoke -and -not $ClickThroughPollSmoke -and -not $script:islandSettings.enabled) { exit }
 
 $mutexName = if ($env:DSH_ISLAND_MUTEX) { $env:DSH_ISLAND_MUTEX } else { 'DshIslandSingleton' }
 $mutex = New-Object System.Threading.Mutex($false, $mutexName)
-if (-not $Smoke -and -not $UiSmoke -and -not $mutex.WaitOne(0)) { exit }
+if (-not $Smoke -and -not $UiSmoke -and -not $ClickThroughSmoke -and -not $ClickThroughPollSmoke -and -not $mutex.WaitOne(0)) { exit }
 
 $w32 = @'
 using System;
@@ -97,6 +99,9 @@ public class W32 {
  [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
  [DllImport("user32.dll", SetLastError = true)] public static extern int GetWindowLong(IntPtr h, int n);
  [DllImport("user32.dll", SetLastError = true)] public static extern int SetWindowLong(IntPtr h, int n, int v);
+  [DllImport("user32.dll", SetLastError = true)] public static extern bool RegisterHotKey(IntPtr h, int id, int mods, int vk);
+  [DllImport("user32.dll", SetLastError = true)] public static extern bool UnregisterHotKey(IntPtr h, int id);
+  [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vk);
  [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
  [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
  [DllImport("kernel32.dll")] public static extern void Sleep(uint ms);
@@ -105,15 +110,34 @@ public class W32 {
  public const int GWL_EXSTYLE = -20;
  public const int WS_EX_TOOLWINDOW = 0x80;
  public const int WS_EX_APPWINDOW = 0x40000;
+ public const int WS_EX_TRANSPARENT = 0x20;
+ public const int WM_HOTKEY = 0x0312;
+ public const int MOD_ALT = 0x1;
+ public const int MOD_CONTROL = 0x2;
+ public const int MOD_SHIFT = 0x4;
+ public const int MOD_NOREPEAT = 0x4000;
  public static bool MakeToolWindow(IntPtr h) {
   if (h == IntPtr.Zero) { return false; }
   int ex = GetWindowLong(h, GWL_EXSTYLE);
   int newEx = (ex | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW;
   int prev = SetWindowLong(h, GWL_EXSTYLE, newEx);
   if (prev == 0 && Marshal.GetLastWin32Error() != 0) { return false; }
-  if (!SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0020)) { return false; }
+  if (!SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020)) { return false; }
   return true;
-}
+ }
+ public static bool SetClickThrough(IntPtr h, bool on) {
+  if (h == IntPtr.Zero) { return false; }
+  int ex = GetWindowLong(h, GWL_EXSTYLE);
+  int newEx = on ? (ex | WS_EX_TRANSPARENT) : (ex & ~WS_EX_TRANSPARENT);
+  if (newEx == ex) { return true; }
+  int prev = SetWindowLong(h, GWL_EXSTYLE, newEx);
+  if (prev == 0 && Marshal.GetLastWin32Error() != 0) { return false; }
+  return SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020);
+ }
+ public static bool HasClickThrough(IntPtr h) {
+  if (h == IntPtr.Zero) { return false; }
+  return (GetWindowLong(h, GWL_EXSTYLE) & WS_EX_TRANSPARENT) != 0;
+ }
  public static bool IsWindowExposed(IntPtr h) {
   try {
    if (h == IntPtr.Zero || !IsWindow(h) || !IsWindowVisible(h) || IsIconic(h)) { return false; }
@@ -241,7 +265,8 @@ $script:lastPath = ''
 $script:lastTicks = [long]0
 $script:lastSnap = $null
 $script:tick = 0
-$script:pausedProbe = $false
+$script:flashText = ''
+$script:flashUntil = [long]0
 $script:lastCompactSig = ''
 $script:lastExpandRenderedSig = ''
 $script:lastListSig = ''
@@ -536,11 +561,32 @@ function Find-DshButtonByNames([IntPtr]$h, [string[]]$names) {
   return $null
 }
 
-function Test-DshPaused {
+function Test-DshStopPoint([IntPtr]$h, [int]$x, [int]$y) {
   try {
-    $h = Get-DshHwnd
-    if ($h -eq [IntPtr]::Zero) { return $false }
-    return ($null -ne (Find-DshButtonByNames $h @('继续', '恢复', 'resume', 'Resume', 'Continue')))
+    $wr = New-Object 'W32+RECT'
+    [void][W32]::GetWindowRect($h, [ref]$wr)
+    if ($wr.Right -le $wr.Left -or $wr.Bottom -le $wr.Top) { return $false }
+    if ($x -lt $wr.Left -or $x -gt $wr.Right -or $y -lt $wr.Top -or $y -gt $wr.Bottom) { return $false }
+    $relX = ($x - $wr.Left) / [double]($wr.Right - $wr.Left)
+    $relY = ($y - $wr.Top) / [double]($wr.Bottom - $wr.Top)
+    # 只接受窗口右下角的小按钮区域，布局漂移时不盲点左侧/工具栏。
+    if ($relX -lt 0.65 -or $relY -lt 0.65) { return $false }
+    $el = [System.Windows.Automation.AutomationElement]::FromPoint([System.Windows.Point]::new($x, $y))
+    if ($null -eq $el) { return $false }
+    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+    for ($i = 0; $i -lt 4 -and $null -ne $el; $i += 1) {
+      if ($el.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button) { break }
+      $el = $walker.GetParent($el)
+    }
+    if ($null -eq $el -or $el.Current.ControlType -ne [System.Windows.Automation.ControlType]::Button) { return $false }
+    $name = [string]$el.Current.Name
+    $aid = [string]$el.Current.AutomationId
+    foreach ($n in @('停止生成', '停止', 'Stop', 'Stop generating')) {
+      if ($aid -and $aid.IndexOf($n, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+      if ($name -and $name.IndexOf($n, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+    }
+    # Chromium 的图标按钮常常没有可读名字；没有名字时只接受上述右下角的小按钮。
+    return [string]::IsNullOrWhiteSpace($name)
   } catch { return $false }
 }
 
@@ -582,9 +628,16 @@ function Stop-DshGeneration {
   if ($cx -lt $r.Left -or $cx -gt $r.Right -or $cy -lt $r.Top -or $cy -gt $r.Bottom) {
     $cx = [int]($r.Left + $w * 0.846); $cy = [int]($r.Top + $hh * 0.908)
   }
+  if (-not (Test-DshStopPoint $h $cx $cy)) { return '未找到可验证的停止按钮（未点击）' }
   [void][W32]::SetForegroundWindow($h)
   [W32]::Click($cx, $cy)
   return ('已点停止 -> ' + $cx + ',' + $cy)
+}
+
+function Set-IslandStatus([string]$text, [int]$holdMs = 1600) {
+  $script:flashText = $text
+  $script:flashUntil = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + [long]$holdMs
+  try { $TaskText.Text = $text } catch { }
 }
 
 $script:cfgScale = 1.0
@@ -856,6 +909,198 @@ function Apply-IslandSkin([bool]$transparent) {
 }
 Apply-IslandSkin ([bool]$script:islandSettings.transparent)
 
+$script:appliedClickThrough = $null
+function Apply-IslandClickThrough([bool]$on) {
+  try {
+    $h = [System.Windows.Interop.WindowInteropHelper]::new($win).Handle
+    if ($h -eq [IntPtr]::Zero) { return $false }
+    if (($null -ne $script:appliedClickThrough) -and ([bool]$script:appliedClickThrough -eq $on) -and ([W32]::HasClickThrough($h) -eq $on)) { return $true }
+    $ok = [W32]::SetClickThrough($h, $on)
+    if ($ok) { $script:appliedClickThrough = $on }
+    else { Write-IslandDebug ('clickThrough: style set returned false on=' + $on) }
+    return $ok
+  } catch {
+    Write-IslandDebug ('clickThrough: ' + $_.Exception.Message)
+    return $false
+  }
+}
+
+function Save-IslandClickThroughFile([bool]$on) {
+  $tmp = $null
+  try {
+    $obj = @{}
+    if (Test-Path -LiteralPath $SettingsFile) {
+      $o = Get-Content -LiteralPath $SettingsFile -Raw -Encoding UTF8 | ConvertFrom-Json
+      foreach ($p in $o.PSObject.Properties) { $obj[$p.Name] = $p.Value }
+    }
+    $obj['clickThrough'] = $on
+    $tmp = $SettingsFile + '.tmp-' + $PID
+    ($obj | ConvertTo-Json) | Set-Content -LiteralPath $tmp -Encoding UTF8
+    Move-Item -LiteralPath $tmp -Destination $SettingsFile -Force
+    $tmp = $null
+    $stamp = [long](Get-Item -LiteralPath $SettingsFile).LastWriteTimeUtc.Ticks
+    $script:lastSettingsMtime = $stamp
+    $script:lastGoodSettings.clickThrough = $on
+    $script:lastGoodSettings.mtime = $stamp
+    return $true
+  } catch {
+    Write-IslandDebug ('clickThrough save: ' + $_.Exception.Message)
+    if ($tmp) { try { Remove-Item -LiteralPath $tmp -Force } catch { } }
+    return $false
+  }
+}
+
+function Save-IslandClickThroughViaControl([bool]$on) {
+  try {
+    $port = [int]$env:DSH_ISLAND_CONTROL_PORT
+    if ($port -le 0 -or $port -gt 65535) { return $false }
+    $body = @{ clickThrough = $on } | ConvertTo-Json -Compress
+    $resp = Invoke-RestMethod -Uri ("http://127.0.0.1:$port/settings?fast=1") -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 1
+    if ($null -eq $resp -or $null -eq $resp.settings -or -not ($resp.settings.clickThrough -is [bool]) -or ([bool]$resp.settings.clickThrough -ne $on)) {
+      Write-IslandDebug 'clickThrough api: unexpected response'
+      return $false
+    }
+    $stamp = [long](Get-Item -LiteralPath $SettingsFile).LastWriteTimeUtc.Ticks
+    $script:lastSettingsMtime = $stamp
+    $script:lastGoodSettings.clickThrough = $on
+    $script:lastGoodSettings.mtime = $stamp
+    return $true
+  } catch {
+    Write-IslandDebug ('clickThrough api: ' + $_.Exception.Message)
+    return $false
+  }
+}
+
+function Save-IslandClickThrough([bool]$on) {
+  if ($env:DSH_ISLAND_CONTROL_PORT) { return Save-IslandClickThroughViaControl $on }
+  return Save-IslandClickThroughFile $on
+}
+
+function Toggle-IslandClickThrough {
+  $prev = [bool]$script:islandSettings.clickThrough
+  $on = -not $prev
+  $script:islandSettings.clickThrough = $on
+  $applied = [bool](Apply-IslandClickThrough $on)
+  $saved = [bool](Save-IslandClickThrough $on)
+  $state = if ($on) { '开' } else { '关' }
+  $hint = if ($script:activeHotkey) { ' · ' + $script:activeHotkey } else { '' }
+  if (-not $applied -or -not $saved) {
+    if (-not $saved) {
+      $script:islandSettings.clickThrough = $prev
+      [void](Apply-IslandClickThrough $prev)
+    }
+    $reason = if (-not $applied -and -not $saved) { '未生效/未保存' } elseif (-not $applied) { '未生效' } else { '未保存' }
+    Write-IslandDebug ('clickThrough toggle failed: ' + $reason)
+    Set-IslandStatus ('鼠标穿透 ' + $state + ' 失败（' + $reason + '）' + $hint)
+    return
+  }
+  Set-IslandStatus ('鼠标穿透 ' + $state + $hint)
+}
+
+$script:hotkeyId = 0x4D49
+$script:hotkeyRegistered = $false
+$script:hotkeyHwnd = [IntPtr]::Zero
+$script:hwndSource = $null
+$script:hotkeyHook = $null
+$script:activeHotkey = ''
+$script:hotkeyNextTry = [long]0
+$script:hotkeyPollDown = $false
+$script:hotkeyPollCandidate = $null
+$script:testKeyState = $null
+function Register-IslandHotkey([IntPtr]$h) {
+  if ($script:hotkeyRegistered -or $h -eq [IntPtr]::Zero -or ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -lt $script:hotkeyNextTry)) { return }
+  try {
+    $candidates = @(
+      [pscustomobject]@{ name = 'Ctrl+Alt+I'; mods = ([W32]::MOD_CONTROL -bor [W32]::MOD_ALT -bor [W32]::MOD_NOREPEAT); vk = 0x49 },
+      [pscustomobject]@{ name = 'Ctrl+Alt+Shift+I'; mods = ([W32]::MOD_CONTROL -bor [W32]::MOD_ALT -bor [W32]::MOD_SHIFT -bor [W32]::MOD_NOREPEAT); vk = 0x49 },
+      [pscustomobject]@{ name = 'Ctrl+Alt+Shift+U'; mods = ([W32]::MOD_CONTROL -bor [W32]::MOD_ALT -bor [W32]::MOD_SHIFT -bor [W32]::MOD_NOREPEAT); vk = 0x55 }
+    )
+    $script:hotkeyPollCandidate = $candidates[$candidates.Count - 1]
+    $registered = $false
+    $lastErr = 0
+    foreach ($candidate in $candidates) {
+      if ([W32]::RegisterHotKey($h, $script:hotkeyId, $candidate.mods, $candidate.vk)) {
+        $script:activeHotkey = $candidate.name
+        $script:hotkeyRegistered = $true
+        $registered = $true
+        break
+      }
+      $lastErr = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+    }
+    if (-not $registered) {
+      Write-IslandDebug ('hotkey: register failed lastErr=' + $lastErr)
+      $script:hotkeyNextTry = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 5000
+      return
+    }
+    Write-IslandDebug ('hotkey: registered ' + $script:activeHotkey)
+    $script:hotkeyNextTry = 0
+    $script:hotkeyHwnd = $h
+    $script:hwndSource = [System.Windows.Interop.HwndSource]::FromHwnd($h)
+    $script:hotkeyHook = [System.Windows.Interop.HwndSourceHook]{
+      param($hwnd, $msg, $wParam, $lParam, [ref]$handled)
+      if ($msg -eq 0x0312 -and [int]$wParam -eq $script:hotkeyId) {
+        $handled.Value = $true
+        try { Toggle-IslandClickThrough } catch { Write-IslandDebug ('hotkey toggle: ' + $_.Exception.Message) }
+      }
+    }
+    if ($script:hwndSource) { $script:hwndSource.AddHook($script:hotkeyHook) }
+    else {
+      Write-IslandDebug 'hotkey: HwndSource missing'
+      try { [void][W32]::UnregisterHotKey($h, $script:hotkeyId) } catch { }
+      $script:hotkeyRegistered = $false
+      $script:hotkeyHwnd = [IntPtr]::Zero
+      $script:activeHotkey = ''
+      $script:hotkeyNextTry = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 5000
+      return
+    }
+  } catch {
+    Write-IslandDebug ('hotkey: ' + $_.Exception.Message)
+    try { if ($script:hotkeyRegistered) { [void][W32]::UnregisterHotKey($h, $script:hotkeyId) } } catch { }
+    $script:hotkeyRegistered = $false
+    $script:hotkeyHwnd = [IntPtr]::Zero
+    $script:hwndSource = $null
+    $script:hotkeyHook = $null
+    $script:activeHotkey = ''
+    $script:hotkeyNextTry = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 5000
+  }
+}
+
+function Get-IslandKeyState([int]$vk) {
+  if ($null -ne $script:testKeyState) {
+    $value = $script:testKeyState[$vk]
+    if ($null -ne $value) { return [int]$value }
+    return 0
+  }
+  return [W32]::GetAsyncKeyState($vk)
+}
+
+function Test-IslandHotkeyPoll {
+  if ($script:hotkeyRegistered) { $script:hotkeyPollDown = $false; return }
+  $candidate = $script:hotkeyPollCandidate
+  if ($null -eq $candidate) { return }
+  $ctrl = ((Get-IslandKeyState 0x11) -band 0x8001) -ne 0
+  $alt = ((Get-IslandKeyState 0x12) -band 0x8001) -ne 0
+  $shift = ((Get-IslandKeyState 0x10) -band 0x8001) -ne 0
+  $key = ((Get-IslandKeyState ([int]$candidate.vk)) -band 0x8001) -ne 0
+  $down = $ctrl -and $alt -and $shift -and $key
+  if ($down -and -not $script:hotkeyPollDown) {
+    Write-IslandDebug 'hotkey: poll toggle'
+    try { Toggle-IslandClickThrough } catch { Write-IslandDebug ('hotkey poll toggle: ' + $_.Exception.Message) }
+  }
+  $script:hotkeyPollDown = $down
+}
+
+function Unregister-IslandHotkey {
+  try { if ($script:hwndSource -and $script:hotkeyHook) { $script:hwndSource.RemoveHook($script:hotkeyHook) } } catch { }
+  try { if ($script:hotkeyRegistered -and $script:hotkeyHwnd -ne [IntPtr]::Zero) { [void][W32]::UnregisterHotKey($script:hotkeyHwnd, $script:hotkeyId) } } catch { }
+  $script:hotkeyRegistered = $false
+  $script:hotkeyHwnd = [IntPtr]::Zero
+  $script:hwndSource = $null
+  $script:hotkeyHook = $null
+  $script:activeHotkey = ''
+  $script:hotkeyNextTry = 0
+}
+
 function Add-RecentLineRow($panel, $line) {
   $sp = New-Object System.Windows.Controls.StackPanel
   $sp.Orientation = 'Horizontal'
@@ -955,6 +1200,13 @@ function Add-SessionRow($panel, $sess) {
 function Update-Island {
   $cfg = Read-IslandSettings
   Apply-IslandSkin ([bool]$cfg.transparent)
+  [void](Apply-IslandClickThrough ([bool]$cfg.clickThrough))
+  if (-not $script:hotkeyRegistered -and ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge $script:hotkeyNextTry)) {
+    try {
+      $hHot = [System.Windows.Interop.WindowInteropHelper]::new($win).Handle
+      if ($hHot -ne [IntPtr]::Zero) { Register-IslandHotkey $hHot }
+    } catch { Write-IslandDebug ('hotkey retry: ' + $_.Exception.Message) }
+  }
   if ($cfg.mtime -ne $script:islandSettings.mtime) {
     if ($cfg.transparent -ne $script:islandSettings.transparent) { $script:previewUntil = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 5000 }
     $script:islandSettings = $cfg
@@ -1004,12 +1256,10 @@ function Update-Island {
       }
     } catch { }
   }
-  if ($s.idle) { $script:pausedProbe = $false }
-  elseif ($script:tick % 8 -eq 0) { $script:pausedProbe = Test-DshPaused }
   $now = Get-Date
   $clock = $now.ToString('HH:mm')
   $date = $now.ToString('M月d日 dddd', [Globalization.CultureInfo]::GetCultureInfo('zh-CN'))
-  $paused = ([bool]$s.paused) -or $script:pausedProbe
+  $paused = [bool]$s.paused
   $hasTask = [bool]$s.hasTask
   $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
   $contextPct = [double]$s.contextPct
@@ -1099,7 +1349,7 @@ function Update-Island {
     try { $RingFg.StrokeDashArray = [Windows.Media.DoubleCollection]::Parse($av + ',' + $ringLen) } catch { }
   }
   if ($expandNeeds -or $rebuildLists) {
-    $HeaderRight.Text = $(if ($s.idle) { 'DeepSeek Island' } else { $s.task })
+    $HeaderRight.Text = $(if ($script:flashText -and $nowMs -lt $script:flashUntil) { $script:flashText } elseif ($s.idle) { 'DeepSeek Island' } else { $s.task })
     $HeaderRight.Foreground = (Get-Brush '#636366')
     $SessionListWrap.Visibility = $(if (@($s.sessionList).Count -gt 1 -or $s.sessionPinned) { 'Visible' } else { 'Collapsed' })
     $BtnFollow.Visibility = $(if ($s.sessionPinned) { 'Visible' } else { 'Collapsed' })
@@ -1205,21 +1455,20 @@ $Root.Add_MouseLeave({ $hover.Stop(); if (-not $script:pinned) { $Expand.Visibil
 $BtnPause.Add_Click({
   try {
     $s = Get-Snapshot
-    $isPaused = ($s -and $s.paused) -or $script:pausedProbe
+    $isPaused = [bool]($s -and $s.paused)
     if ($isPaused) { $names = @('继续', '恢复', 'resume') } else { $names = @('暂停') }
     $hit = Invoke-DshButton $names
     if ($hit) {
-      $script:pausedProbe = -not $isPaused
-      $TaskText.Text = ('已点 ' + $hit)
+      Set-IslandStatus ('已点 ' + $hit)
       Schedule-IslandRefresh 700
     }
-    else { $TaskText.Text = ('没找到按钮: ' + ($names -join '/')) }
-  } catch { $TaskText.Text = ('暂停失败: ' + $_.Exception.Message) }
+    else { Set-IslandStatus ('没找到按钮: ' + ($names -join '/')) }
+  } catch { Set-IslandStatus ('暂停失败: ' + $_.Exception.Message) }
   try { Collapse-Island } catch { }
 })
 
 $BtnStop.Add_Click({
-  try { $TaskText.Text = Stop-DshGeneration; Schedule-IslandRefresh 700 } catch { $TaskText.Text = ('打断失败: ' + $_.Exception.Message) }
+  try { Set-IslandStatus (Stop-DshGeneration); Schedule-IslandRefresh 700 } catch { Set-IslandStatus ('打断失败: ' + $_.Exception.Message) }
   try { Collapse-Island } catch { }
 })
 
@@ -1247,8 +1496,11 @@ $timerMs = 2000
 if ($env:DSH_ISLAND_INTERVAL_MS) { try { $timerMs = [int]$env:DSH_ISLAND_INTERVAL_MS } catch { } }
 $timerMs = [Math]::Max(500, [Math]::Min(10000, $timerMs))
 $timer.Interval = [TimeSpan]::FromMilliseconds($timerMs)
-$timer.Add_Tick({ Update-Island })
-$win.Add_Closed({ try { $timer.Stop(); if ($null -ne $script:refreshTimer) { $script:refreshTimer.Stop() }; [CacheSignal]::Stop() } catch { } })
+$timer.Add_Tick({ try { Update-Island } catch { Write-IslandDebug ('timer update: ' + $_.Exception.Message) } })
+$hotkeyTimer = New-Object System.Windows.Threading.DispatcherTimer
+$hotkeyTimer.Interval = [TimeSpan]::FromMilliseconds(120)
+$hotkeyTimer.Add_Tick({ try { Test-IslandHotkeyPoll } catch { Write-IslandDebug ('hotkey poll timer: ' + $_.Exception.Message) } })
+$win.Add_Closed({ try { $timer.Stop(); $hotkeyTimer.Stop(); if ($null -ne $script:refreshTimer) { $script:refreshTimer.Stop() }; [CacheSignal]::Stop(); Unregister-IslandHotkey } catch { } })
 
 $AccentDot.Opacity = 0.92
 
@@ -1332,6 +1584,8 @@ $win.Add_Loaded({
     $h = [System.Windows.Interop.WindowInteropHelper]::new($win).Handle
     if ($h -ne [IntPtr]::Zero) {
       if (-not [W32]::MakeToolWindow($h)) { Write-IslandDebug 'toolwindow: style set returned false' }
+      [void](Apply-IslandClickThrough ([bool]$script:islandSettings.clickThrough))
+      Register-IslandHotkey $h
     }
   } catch { Write-IslandDebug ('toolwindow: ' + $_.Exception.Message) }
   # 固定位置：忽略历史 pos.json，始终按屏幕顶部水平中央摆放。
@@ -1340,6 +1594,7 @@ $win.Add_Loaded({
   if ($env:DSH_ISLAND_NO_TIMER -ne '1') {
     try { Update-Island } catch { }
     $timer.Start()
+    $hotkeyTimer.Start()
   }
 })
 $win.Add_ContentRendered({
@@ -1348,12 +1603,80 @@ $win.Add_ContentRendered({
     if ($null -eq $script:anchorCx) { Set-DefaultPosition } else { Center-Horizontal }
   }
   try {
+    $hHot = [System.Windows.Interop.WindowInteropHelper]::new($win).Handle
+    if ($hHot -ne [IntPtr]::Zero) { Register-IslandHotkey $hHot }
+  } catch { Write-IslandDebug ('hotkey contentRendered: ' + $_.Exception.Message) }
+  try {
     if ($script:islandHidden -and $script:prevForeground -ne [IntPtr]::Zero) {
       $hSelf = [System.Windows.Interop.WindowInteropHelper]::new($win).Handle
       if ($hSelf -ne [IntPtr]::Zero -and [W32]::GetForegroundWindow() -eq $hSelf) { [void][W32]::SetForegroundWindow($script:prevForeground) }
     }
   } catch { }
 })
+
+if ($ClickThroughSmoke) {
+  try {
+    $h = [System.Windows.Interop.WindowInteropHelper]::new($win).EnsureHandle()
+    $okOn = [W32]::SetClickThrough($h, $true)
+    $exOn = [W32]::GetWindowLong($h, -20)
+    $hasOn = (($exOn -band 0x20) -ne 0)
+    $okOff = [W32]::SetClickThrough($h, $false)
+    $exOff = [W32]::GetWindowLong($h, -20)
+    $hasOff = (($exOff -band 0x20) -ne 0)
+    $before = [bool]$script:islandSettings.clickThrough
+    $hotkeyOk = $false
+    $hookToggled = $false
+    $hookStyle = $false
+    $hotkeyError = ''
+    try {
+      Register-IslandHotkey $h
+      $hotkeyOk = [bool]$script:hotkeyRegistered
+      if ($hotkeyOk -and $script:hotkeyHook) {
+        $handled = $false
+        $script:hotkeyHook.Invoke($h, 0x0312, [IntPtr]$script:hotkeyId, [IntPtr]::Zero, [ref]$handled)
+        $hookToggled = ([bool]$script:islandSettings.clickThrough -ne $before)
+        $hookStyle = [W32]::HasClickThrough($h)
+      }
+    } catch { $hotkeyError = $_.Exception.Message }
+    $hotkeyName = [string]$script:activeHotkey
+    try { Unregister-IslandHotkey } catch { }
+    $result = [pscustomobject]@{ on = [bool]($okOn -and $hasOn); off = [bool]($okOff -and -not $hasOff); hotkey = $hotkeyOk; hotkeyName = $hotkeyName; hook = $hookToggled; hookStyle = $hookStyle; error = $hotkeyError; exOn = $exOn; exOff = $exOff }
+    'CLICK_THROUGH_SMOKE ' + ($result | ConvertTo-Json -Compress)
+    if ($result.on -and $result.off -and $result.hotkey -and $result.hotkeyName -and $result.hook -and $result.hookStyle) { exit 0 } else { exit 1 }
+  } catch { 'CLICK_THROUGH_SMOKE_ERROR ' + $_.Exception.Message; exit 1 }
+}
+
+if ($ClickThroughPollSmoke) {
+  try {
+    $h = [System.Windows.Interop.WindowInteropHelper]::new($win).EnsureHandle()
+    $script:hotkeyRegistered = $false
+    $script:hotkeyPollCandidate = [pscustomobject]@{ name = 'Ctrl+Alt+Shift+U'; mods = ([W32]::MOD_CONTROL -bor [W32]::MOD_ALT -bor [W32]::MOD_SHIFT -bor [W32]::MOD_NOREPEAT); vk = 0x55 }
+    $script:hotkeyPollDown = $false
+    $before = [W32]::HasClickThrough($h)
+    $script:testKeyState = @{ 0x11 = 0x8001; 0x12 = 0x8001; 0x10 = 0x8001; 0x55 = 0x8001 }
+    Test-IslandHotkeyPoll
+    $afterOn = [W32]::HasClickThrough($h)
+    $script:testKeyState = @{}
+    Test-IslandHotkeyPoll
+    $script:testKeyState = @{ 0x11 = 0x8001; 0x12 = 0x8001; 0x10 = 0x8001; 0x55 = 0x8001 }
+    Test-IslandHotkeyPoll
+    $afterOff = [W32]::HasClickThrough($h)
+    $script:testKeyState = @{}
+    Test-IslandHotkeyPoll
+    $script:testKeyState = @{ 0x11 = 0x8001; 0x12 = 0x8001; 0x10 = 0x8001; 0x55 = 0x0001 }
+    Test-IslandHotkeyPoll
+    $quickOn = [W32]::HasClickThrough($h)
+    $script:testKeyState = @{}
+    Test-IslandHotkeyPoll
+    $script:testKeyState = @{ 0x11 = 0x8001; 0x12 = 0x8001; 0x10 = 0x8001; 0x55 = 0x0001 }
+    Test-IslandHotkeyPoll
+    $quickOff = [W32]::HasClickThrough($h)
+    $script:testKeyState = $null
+    $result = [pscustomobject]@{ on = [bool](-not $before -and $afterOn); off = [bool]($afterOn -and -not $afterOff); quick = [bool]($quickOn -and -not $quickOff); vk = [int]$script:hotkeyPollCandidate.vk }
+    'CLICK_THROUGH_POLL_SMOKE ' + ($result | ConvertTo-Json -Compress)
+    if ($result.on -and $result.off) { exit 0 } else { exit 1 }
+  } catch { 'CLICK_THROUGH_POLL_SMOKE_ERROR ' + $_.Exception.Message; exit 1 }
+}
 
 if ($UiSmoke) {
   try {

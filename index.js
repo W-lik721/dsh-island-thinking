@@ -18,19 +18,29 @@ export const name = 'dsh-island-thinking';
 
 const execFileAsync = promisify(execFile);
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
-const PORT = Number(process.env.DSH_ISLAND_CONTROL_PORT || 47913);
+export const CONTROL_PORT = 47913;
+// 生产环境固定回环端口；只有测试进程可以用 DSH_ISLAND_TEST_MODE=1 临时改端口，避免用户环境出现两个端口真值。
+export function controlPortForEnv(env = process.env) {
+  if (env && env.DSH_ISLAND_TEST_MODE === '1' && env.DSH_ISLAND_CONTROL_PORT) {
+    const port = Number(env.DSH_ISLAND_CONTROL_PORT);
+    if (Number.isInteger(port) && port > 0 && port < 65536) return port;
+  }
+  return CONTROL_PORT;
+}
+const PORT = controlPortForEnv();
 const ISLAND_SCRIPT = process.env.DSH_ISLAND_SCRIPT || path.join(MODULE_DIR, 'island', 'DshIsland.ps1');
 const PWSH = process.env.DSH_PWSH || 'C:\\Program Files\\PowerShell\\7\\pwsh.exe';
 const STATE_DIR = path.join(process.env.APPDATA || process.env.USERPROFILE || '.', 'DshIsland');
 const SETTINGS_FILE = path.join(STATE_DIR, 'settings.json');
 const PID_FILE = path.join(STATE_DIR, 'island-pids.json');
-const DEFAULTS = { enabled: true, backgroundOnly: true, transparent: true };
+const DEFAULTS = { enabled: true, backgroundOnly: true, transparent: true, clickThrough: false };
 const WATCHDOG_MS = Math.max(1000, Number(process.env.DSH_ISLAND_WATCHDOG_MS || 3000));
 const START_COOLDOWN_MS = Math.max(0, Number(process.env.DSH_ISLAND_START_COOLDOWN_MS || 2000));
 const STOP_WAIT_MS = Math.max(1000, Number(process.env.DSH_ISLAND_STOP_WAIT_MS || 5000));
 const MAX_BODY_BYTES = Math.max(1024, Number(process.env.DSH_ISLAND_MAX_BODY_BYTES || 16384));
 const PROJECTION_TIMEOUT_MS = Math.max(50, Number(process.env.DSH_ISLAND_PROJECTION_TIMEOUT_MS || 1500));
 const STALE_SWEEP_MS = Math.max(10000, Number(process.env.DSH_ISLAND_STALE_SWEEP_MS || 60000));
+const LISTEN_RETRY_MS = 1500;
 
 function withThinkingProjections(ctx, timeoutMs = PROJECTION_TIMEOUT_MS) {
   return new Promise(resolve => {
@@ -102,6 +112,7 @@ export function registerThinkingProjection(ctx, options = {}) {
 }
 
 let watchdogTimer = null;
+let listenRetryTimer = null;
 let disposed = false;
 let starting = null;
 let startingGeneration = -1;
@@ -180,6 +191,7 @@ function readSettings() {
       enabled: typeof value.enabled === 'boolean' ? value.enabled : DEFAULTS.enabled,
       backgroundOnly: typeof value.backgroundOnly === 'boolean' ? value.backgroundOnly : DEFAULTS.backgroundOnly,
       transparent: typeof value.transparent === 'boolean' ? value.transparent : DEFAULTS.transparent,
+      clickThrough: typeof value.clickThrough === 'boolean' ? value.clickThrough : DEFAULTS.clickThrough,
     };
   } catch {
     return { ...DEFAULTS };
@@ -192,6 +204,7 @@ function writeSettings(next) {
     enabled: typeof next.enabled === 'boolean' ? next.enabled : DEFAULTS.enabled,
     backgroundOnly: typeof next.backgroundOnly === 'boolean' ? next.backgroundOnly : DEFAULTS.backgroundOnly,
     transparent: typeof next.transparent === 'boolean' ? next.transparent : DEFAULTS.transparent,
+    clickThrough: typeof next.clickThrough === 'boolean' ? next.clickThrough : DEFAULTS.clickThrough,
   };
   const temp = SETTINGS_FILE + '.tmp-' + process.pid + '-' + Date.now();
   fs.writeFileSync(temp, JSON.stringify(value, null, 2) + '\n', 'utf8');
@@ -306,6 +319,7 @@ function spawnIslandProcess() {
       cwd: path.dirname(ISLAND_SCRIPT),
       windowsHide: true,
       stdio: 'ignore',
+      env: { ...process.env, DSH_ISLAND_CONTROL_PORT: String(controlPortForEnv()) },
     });
     let settled = false;
     const timer = setTimeout(() => {
@@ -539,7 +553,13 @@ function listenServer(server) {
 function ensureExitHandler() {
   if (globalThis.__dshIslandExitHandlerInstalled) return;
   globalThis.__dshIslandExitHandlerInstalled = true;
-  process.once('exit', () => { try { stopIslandSync(); } catch {} });
+  // 热重载会替换 __dshIslandControlCleanup；退出时读全局最新清理函数，不能闭包绑定首次加载的 launchedPids。
+  process.once('exit', () => {
+    try {
+      if (typeof globalThis.__dshIslandControlCleanup === 'function') globalThis.__dshIslandControlCleanup();
+      else stopIslandSync();
+    } catch {}
+  });
 }
 
 export function apply(ctx) {
@@ -577,6 +597,10 @@ export function apply(ctx) {
       if (req.method === 'POST' && (url.pathname === '/settings' || url.pathname === '/api/settings')) {
         const body = await readBody(req);
         const next = writeSettings({ ...readSettings(), ...body });
+        if (url.searchParams.get('fast') === '1') {
+          send(req, res, 200, { settings: next });
+          return;
+        }
         if (next.enabled) await ensureStarted(gen);
         else await stopIsland();
         send(req, res, 200, await snapshot());
@@ -606,6 +630,7 @@ export function apply(ctx) {
     disposed = true;
     runtimeGeneration += 1;
     stopWatchdog();
+    if (listenRetryTimer) { clearTimeout(listenRetryTimer); listenRetryTimer = null; }
     try { if (typeof disposeThinking === 'function') disposeThinking(); } catch {}
     const close = closeServer(server);
     try { stopIslandSync(); } catch {}
@@ -629,6 +654,14 @@ export function apply(ctx) {
       void bootstrap(gen).catch(error => console.error('[dsh-island-thinking] start failed:', error?.message ?? error));
     } catch (error) {
       console.error('[dsh-island-thinking] server start failed:', error?.message ?? error);
+      if (!disposed && gen === runtimeGeneration && listenRetryTimer === null) {
+        listenRetryTimer = setTimeout(() => {
+          listenRetryTimer = null;
+          if (disposed || gen !== runtimeGeneration) return;
+          void activate();
+        }, LISTEN_RETRY_MS);
+        if (typeof listenRetryTimer.unref === 'function') listenRetryTimer.unref();
+      }
     }
   };
   void activate();
