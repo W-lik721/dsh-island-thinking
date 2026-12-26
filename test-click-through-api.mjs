@@ -55,14 +55,26 @@ try {
     DSH_ISLAND_CONTROL_PORT: String(port),
     DSH_ISLAND_DEBUG: '0',
   };
-  const stdout = await new Promise((resolve, reject) => {
+  const spawnOnce = () => new Promise((resolve, reject) => {
     execFile(pwsh, ['-STA', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-ClickThroughPollSmoke'], {
       encoding: 'utf8', windowsHide: true, timeout: 40000, env,
     }, (err, out, errout) => {
       if (String(out || '').includes('CLICK_THROUGH_POLL_SMOKE ')) return resolve(out);
-      reject(err || new Error('poll smoke failed: ' + (errout || '')));
+      reject({ err, out, errout });
     });
   });
+  let stdout = null;
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 4 && stdout === null; attempt += 1) {
+    try {
+      stdout = await spawnOnce();
+    } catch (e) {
+      lastErr = e;
+      console.error('attempt ' + attempt + ' failed: code=' + (e.err && e.err.code) + ' stdout=' + JSON.stringify(String(e.out || '').slice(0, 200)) + ' stderr=' + JSON.stringify(String(e.errout || '').slice(0, 500)));
+      if (attempt < 4) await new Promise((r) => setTimeout(r, 1500));
+    }
+  }
+  if (stdout === null) throw new Error('poll smoke failed after retries: ' + (lastErr && (lastErr.errout || lastErr.err)));
   const line = String(stdout).split(/\r?\n/).find((item) => item.startsWith('CLICK_THROUGH_POLL_SMOKE '));
   if (!line) throw new Error('CLICK_THROUGH_POLL_SMOKE output missing');
   const poll = JSON.parse(line.slice('CLICK_THROUGH_POLL_SMOKE '.length));

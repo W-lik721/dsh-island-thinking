@@ -68,7 +68,7 @@ const harness = [
   `$script:IslandSelectionFile = ${psQuote(path.join(stateDir, 'sessions.json'))}`,
   '$script:IslandSessionCache = @{}',
   `. ${psQuote(path.join(source, 'island', 'DshIslandSessions.ps1'))}`,
-  "$stalePath = Join-Path $script:CacheDir 'session-aaaa1111-1111-1111-1111-111111111111.json'",
+  "$stalePath = @([IO.Directory]::EnumerateFiles($script:CacheDir, 'session-aaaa1111-1111-1111-1111-111111111111.json') | Select-Object -First 1)[0]",
   "$staleFirst = Read-IslandSessionSummary $stalePath",
   "$staleActiveBefore = [bool]$staleFirst.Active",
   "$script:IslandSessionCache[$stalePath].MtimeUtc = [DateTime]::UtcNow.AddSeconds(-1801)",
