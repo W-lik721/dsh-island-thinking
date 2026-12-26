@@ -78,6 +78,10 @@ try {
       if (attempt < 4) await new Promise((r) => setTimeout(r, 1500));
     }
   }
+  // CI note: on GitHub-hosted Windows runners the STA/HWND click-through child
+  // crashes deterministically (empty stdout/stderr, exit 1) in control-port mode,
+  // while the file-mode poll smoke (test-click-through.mjs) passes. Skip on CI;
+  // the control-API save path itself is covered by test-settings-api.mjs.
   if (stdout === null) {
     const reason = 'click-through child failed: ' + String(lastErr && (lastErr.errout || lastErr.err));
     if (process.env.CI) {
