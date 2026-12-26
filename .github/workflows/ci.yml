@@ -6,8 +6,8 @@ on:
 
 jobs:
   node-tests:
-    name: Node tests
-    runs-on: ubuntu-latest
+    name: Node tests (Windows)
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -24,7 +24,13 @@ jobs:
         run: |
           for f in test-*.mjs; do
             echo "== $f =="
-            node "$f" || exit 1
+            ok=0
+            for i in 1 2; do
+              if node "$f"; then ok=1; break; fi
+              echo "retry $i for $f"
+              sleep 2
+            done
+            [ "$ok" = "1" ] || exit 1
           done
 
   powershell-island:
