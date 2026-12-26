@@ -22,6 +22,7 @@ jobs:
       - name: Run every test-*.mjs
         shell: bash
         run: |
+          failed=""
           for f in test-*.mjs; do
             echo "== $f =="
             ok=0
@@ -30,8 +31,10 @@ jobs:
               echo "retry $i for $f"
               sleep 2
             done
-            [ "$ok" = "1" ] || exit 1
+            if [ "$ok" = "1" ]; then echo "PASS $f"; else echo "FAIL $f"; failed="$failed $f"; fi
           done
+          echo "FAILED_LIST:$failed"
+          if [ -n "$failed" ]; then exit 1; fi
 
   powershell-island:
     name: PowerShell island
