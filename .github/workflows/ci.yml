@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  node-tests:
+    name: Node tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: List repository root (context)
+        shell: bash
+        run: ls
+
+      - name: Run every test-*.mjs
+        shell: bash
+        run: |
+          for f in test-*.mjs; do
+            echo "== $f =="
+            node "$f" || exit 1
+          done
+
+  powershell-island:
+    name: PowerShell island
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check DshIsland.ps1 syntax
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errs = $null
+          $file = (Resolve-Path 'island/DshIsland.ps1').Path
+          [System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$tokens, [ref]$errs) | Out-Null
+          if ($errs.Count -ne 0) {
+            $errs | Format-List | Out-String | Write-Host
+            exit 1
+          }
+          Write-Host "Syntax OK ($($tokens.Count) tokens)"
+
+      - name: Smoke
+        shell: pwsh
+        run: pwsh -NoProfile -STA -ExecutionPolicy Bypass -File island/DshIsland.ps1 -Smoke
+
+      - name: UI smoke
+        shell: pwsh
+        run: pwsh -NoProfile -STA -ExecutionPolicy Bypass -File island/DshIsland.ps1 -UiSmoke

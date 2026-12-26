@@ -562,6 +562,37 @@ function ensureExitHandler() {
   });
 }
 
+function resolveSessionsFromCtx(ctx) {
+  const cands = [];
+  try { cands.push(ctx?.sessions); } catch {}
+  try { cands.push(typeof ctx?.get === 'function' ? ctx.get('sessions') : undefined); } catch {}
+  try { cands.push(ctx?.reflect && typeof ctx.reflect.get === 'function' ? ctx.reflect.get('sessions') : undefined); } catch {}
+  try { cands.push(ctx?.root && ctx.root.sessions); } catch {}
+  for (const it of cands) { if (it && typeof it.retain === 'function') return it; }
+  return null;
+}
+async function abortSession(ctx, sessionId) {
+  const sessions = resolveSessionsFromCtx(ctx);
+  if (!sessions) return { ok: false, reason: 'no-sessions-service' };
+  if (!sessionId) return { ok: false, reason: 'no-session-id' };
+  let ref = null;
+  try {
+    ref = sessions.retain(sessionId, { source: 'island-abort' });
+    const held = await Promise.race([
+      Promise.resolve(ref.ready),
+      delay(4000).then(() => { throw new Error('session-ready-timeout'); }),
+    ]);
+    const session = held && typeof held.prompt === 'function' ? held : (held && (held.session ?? held.binding));
+    if (!session || typeof session.prompt !== 'function') throw new Error('no-session-handle');
+    await session.prompt([{ type: 'text', text: '（灵动岛）打断当前任务' }], 'steer');
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, reason: String(error?.message ?? error) };
+  } finally {
+    try { if (ref && typeof ref.release === 'function') ref.release(); } catch {}
+  }
+}
+
 export function apply(ctx) {
   const previousCleanup = globalThis.__dshIslandControlCleanup;
   const previousServer = globalThis.__dshIslandControlServer;
@@ -616,6 +647,12 @@ export function apply(ctx) {
         writeSettings({ ...readSettings(), enabled: false });
         await stopIsland();
         send(req, res, 200, await snapshot());
+        return;
+      }
+      if (req.method === 'POST' && (url.pathname === '/abort' || url.pathname === '/api/abort')) {
+        const body = await readBody(req);
+        const result = await abortSession(ctx, String(body?.sessionId || ''));
+        send(req, res, result.ok ? 200 : 202, result);
         return;
       }
       send(req, res, 404, { error: 'not found' });
