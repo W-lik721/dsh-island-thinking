@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
-const code = readFileSync('D:/Users/13115/Documents/deepseek-harness/default-workspace/dsh-island-control/client.js', 'utf8');
+const code = readFileSync(new URL('./client.js', import.meta.url), 'utf8');
 let mod;
 let stateIndex = 0;
 const initial = [

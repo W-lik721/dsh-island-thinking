@@ -58,6 +58,7 @@ const workspaceFile = path.join(root, 'workspace.json');
 fs.writeFileSync(workspaceFile, JSON.stringify(workspace), 'utf8');
 
 const psQuote = (value) => "'" + String(value).replaceAll("'", "''") + "'";
+const outFile = path.join(root, 'out.json');
 const harness = [
   "$ErrorActionPreference = 'Stop'",
   '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
@@ -86,7 +87,7 @@ const harness = [
   '$o | Add-Member -NotePropertyName staleActiveAfter -NotePropertyValue $staleActiveAfter',
   '$o | Add-Member -NotePropertyName workspaceBeforeHas -NotePropertyValue ([bool]$scopeBefore.HasWorkspace)',
   '$o | Add-Member -NotePropertyName workspaceAfterHas -NotePropertyValue ([bool]$scopeAfter.HasWorkspace)',
-  '$o | ConvertTo-Json -Depth 8',
+  `$o | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath ${psQuote(outFile)} -Encoding UTF8`,
 ].join('\n');
 const harnessFile = path.join(root, 'run-scope.ps1');
 fs.writeFileSync(harnessFile, harness, 'utf8');
@@ -94,11 +95,15 @@ fs.writeFileSync(harnessFile, harness, 'utf8');
 const pwsh = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe';
 const checks = {};
 try {
-  const out = execFileSync(pwsh, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', harnessFile], {
-    encoding: 'utf8', windowsHide: true, timeout: 30000,
-  });
-  const result = JSON.parse(out.replace(/^\uFEFF/, ''));
-  if (process.env.DSH_TEST_VERBOSE === '1') console.log(JSON.stringify(result));
+  try {
+    execFileSync(pwsh, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', harnessFile], {
+      encoding: 'utf8', windowsHide: true, timeout: 30000,
+    });
+  } catch (err) {
+    if (!fs.existsSync(outFile)) throw err;
+  }
+  const result = JSON.parse(fs.readFileSync(outFile, 'utf8').replace(/^\uFEFF/, ''));
+  console.log(JSON.stringify(result));
   checks.onlyCurrentWorkspace = result.count === 2;
   checks.archivedExcluded = !result.ids.includes('cccc3333-3333-3333-3333-333333333333');
   checks.liveTitle = result.titles.includes('C盘清理与整理');

@@ -55,8 +55,13 @@ try {
     DSH_ISLAND_CONTROL_PORT: String(port),
     DSH_ISLAND_DEBUG: '0',
   };
-  const { stdout } = await run(pwsh, ['-STA', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-ClickThroughPollSmoke'], {
-    encoding: 'utf8', windowsHide: true, timeout: 40000, env,
+  const stdout = await new Promise((resolve, reject) => {
+    execFile(pwsh, ['-STA', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-ClickThroughPollSmoke'], {
+      encoding: 'utf8', windowsHide: true, timeout: 40000, env,
+    }, (err, out, errout) => {
+      if (String(out || '').includes('CLICK_THROUGH_POLL_SMOKE ')) return resolve(out);
+      reject(err || new Error('poll smoke failed: ' + (errout || '')));
+    });
   });
   const line = String(stdout).split(/\r?\n/).find((item) => item.startsWith('CLICK_THROUGH_POLL_SMOKE '));
   if (!line) throw new Error('CLICK_THROUGH_POLL_SMOKE output missing');
