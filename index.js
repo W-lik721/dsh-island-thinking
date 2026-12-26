@@ -33,7 +33,8 @@ const PWSH = process.env.DSH_PWSH || 'C:\\Program Files\\PowerShell\\7\\pwsh.exe
 const STATE_DIR = path.join(process.env.APPDATA || process.env.USERPROFILE || '.', 'DshIsland');
 const SETTINGS_FILE = path.join(STATE_DIR, 'settings.json');
 const PID_FILE = path.join(STATE_DIR, 'island-pids.json');
-const DEFAULTS = { enabled: true, backgroundOnly: true, transparent: true, clickThrough: false };
+// 默认值单一来源：island/defaults.json（PS 侧的 DshIsland.ps1 也读同一份）。
+const DEFAULTS = (() => { try { const r = JSON.parse(fs.readFileSync(path.join(MODULE_DIR, 'island', 'defaults.json'), 'utf8')); return { enabled: r.enabled !== false, backgroundOnly: r.backgroundOnly !== false, transparent: r.transparent !== false, clickThrough: r.clickThrough === true, completionPulse: r.completionPulse !== false }; } catch { return { enabled: true, backgroundOnly: true, transparent: true, clickThrough: false, completionPulse: true }; } })();
 const WATCHDOG_MS = Math.max(1000, Number(process.env.DSH_ISLAND_WATCHDOG_MS || 3000));
 const START_COOLDOWN_MS = Math.max(0, Number(process.env.DSH_ISLAND_START_COOLDOWN_MS || 2000));
 const STOP_WAIT_MS = Math.max(1000, Number(process.env.DSH_ISLAND_STOP_WAIT_MS || 5000));
@@ -41,6 +42,7 @@ const MAX_BODY_BYTES = Math.max(1024, Number(process.env.DSH_ISLAND_MAX_BODY_BYT
 const PROJECTION_TIMEOUT_MS = Math.max(50, Number(process.env.DSH_ISLAND_PROJECTION_TIMEOUT_MS || 1500));
 const STALE_SWEEP_MS = Math.max(10000, Number(process.env.DSH_ISLAND_STALE_SWEEP_MS || 60000));
 const LISTEN_RETRY_MS = 1500;
+const DISCOVERY_TTL_MS = Math.max(5000, Number(process.env.DSH_ISLAND_DISCOVERY_TTL_MS || 20000));
 
 function withThinkingProjections(ctx, timeoutMs = PROJECTION_TIMEOUT_MS) {
   return new Promise(resolve => {
@@ -127,6 +129,7 @@ let runningCacheAt = 0;
 let runningCacheValue = false;
 let watchdogBusy = false;
 let staleSweepAt = 0;
+let lastDiscoveryAt = 0;
 
 function delay(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
 
@@ -192,6 +195,7 @@ function readSettings() {
       backgroundOnly: typeof value.backgroundOnly === 'boolean' ? value.backgroundOnly : DEFAULTS.backgroundOnly,
       transparent: typeof value.transparent === 'boolean' ? value.transparent : DEFAULTS.transparent,
       clickThrough: typeof value.clickThrough === 'boolean' ? value.clickThrough : DEFAULTS.clickThrough,
+      completionPulse: typeof value.completionPulse === 'boolean' ? value.completionPulse : DEFAULTS.completionPulse,
     };
   } catch {
     return { ...DEFAULTS };
@@ -200,11 +204,15 @@ function readSettings() {
 
 function writeSettings(next) {
   fs.mkdirSync(STATE_DIR, { recursive: true });
+  let prev = {};
+  try { const raw = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8')); if (raw && typeof raw === 'object') prev = raw; } catch {}
   const value = {
+    ...prev,
     enabled: typeof next.enabled === 'boolean' ? next.enabled : DEFAULTS.enabled,
     backgroundOnly: typeof next.backgroundOnly === 'boolean' ? next.backgroundOnly : DEFAULTS.backgroundOnly,
     transparent: typeof next.transparent === 'boolean' ? next.transparent : DEFAULTS.transparent,
     clickThrough: typeof next.clickThrough === 'boolean' ? next.clickThrough : DEFAULTS.clickThrough,
+    completionPulse: typeof next.completionPulse === 'boolean' ? next.completionPulse : DEFAULTS.completionPulse,
   };
   const temp = SETTINGS_FILE + '.tmp-' + process.pid + '-' + Date.now();
   fs.writeFileSync(temp, JSON.stringify(value, null, 2) + '\n', 'utf8');
@@ -257,7 +265,8 @@ async function pidsAlive(pids) {
   return pids.filter(isPidAlive);
 }
 
-async function isRunning() {
+async function isRunning(options = {}) {
+  const force = options.force === true;
   const now = Date.now();
   if (now - runningCacheAt < 1200) return runningCacheValue;
   if (runningProbe) return runningProbe;
@@ -276,6 +285,11 @@ async function isRunning() {
       if (alive.length !== known.length) writePidFile();
       if (alive.length > 0) return true;
     }
+    // 兜底的全量 CIM 发现很贵（每次 spawn 一个 pwsh）。只在 pidfile 缺失/失效且上次发现已过 TTL 时才做，
+    // 避免 watchdog/面板轮询在稳态下每几秒起一个 pwsh。
+    const discoveryNow = Date.now();
+    if (!force && discoveryNow - lastDiscoveryAt < DISCOVERY_TTL_MS) return false;
+    lastDiscoveryAt = discoveryNow;
     const discovered = await islandPids();
     if (discovered.length) rememberPids(discovered);
     return discovered.length > 0;
@@ -460,7 +474,7 @@ async function bootstrap(gen = runtimeGeneration) {
 
 async function snapshot() {
   const settings = readSettings();
-  return { settings, running: await isRunning(), port: PORT, script: ISLAND_SCRIPT, watchdogMs: WATCHDOG_MS };
+  return { settings, running: await isRunning({ force: true }), port: PORT, script: ISLAND_SCRIPT, watchdogMs: WATCHDOG_MS };
 }
 
 export function allowedOrigin(origin) {
@@ -562,6 +576,9 @@ function ensureExitHandler() {
   });
 }
 
+// 与 client.js 的 resolveSessions()/sendPrompt() 是同一套「候选源 → retain → ready → prompt」逻辑。
+// 但 client.js 是浏览器 CJS bundle（require('react')）、index.js 是 node ESM，无法安全共享一个模块而不动打包边界，
+// 所以刻意保留两份；改这里时请同步 client.js 的 ready 超时(4000)与文本，保持行为一致。
 function resolveSessionsFromCtx(ctx) {
   const cands = [];
   try { cands.push(ctx?.sessions); } catch {}
@@ -580,12 +597,19 @@ async function abortSession(ctx, sessionId) {
     ref = sessions.retain(sessionId, { source: 'island-abort' });
     const held = await Promise.race([
       Promise.resolve(ref.ready),
-      delay(4000).then(() => { throw new Error('session-ready-timeout'); }),
+      delay(3500).then(() => { throw new Error('session-ready-timeout'); }),
     ]);
     const session = held && typeof held.prompt === 'function' ? held : (held && (held.session ?? held.binding));
+    // 优先用会话原生 cancel()：只停止当前轮并保留待处理 inbox，不会把一条文字当成新的用户输入再跑一轮。
+    if (session && typeof session.cancel === 'function') {
+      const result = await session.cancel();
+      if (result && result.ok === false) throw new Error(result.error?.message || 'cancel-rejected');
+      return { ok: true, via: 'cancel' };
+    }
+    // 旧版 DSH 没有 cancel()：退回 steer，文本压到最小，避免污染会话历史。
     if (!session || typeof session.prompt !== 'function') throw new Error('no-session-handle');
-    await session.prompt([{ type: 'text', text: '（灵动岛）打断当前任务' }], 'steer');
-    return { ok: true };
+    await session.prompt([{ type: 'text', text: '（灵动岛）中断' }], 'steer');
+    return { ok: true, via: 'steer' };
   } catch (error) {
     return { ok: false, reason: String(error?.message ?? error) };
   } finally {

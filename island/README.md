@@ -22,13 +22,20 @@
 - **空闲展开**：大号居中 HH:mm + 日期 + 今日四项指标（轮次 / 工具调用 / 今日 Token / 工作时长）+ 打开 Harness；不再显示「最近任务」，并修正时钟居中（左右内边距对称）。
 - **状态配色**：待机青 `#64D2FF`；思考紫 `#BF5AF2`；执行代码靛 `#5E5CE6`；执行工具蓝 `#0A84FF`；暂停黄 `#FFD60A`。鲸鱼白色，暂停时灰白。
 - 悬停约 0.7 秒展开，移出收起，单击紧凑行固定；固定后展开头部右侧出现「收起」按钮，点击即可取消固定并收起。展开/收起围绕屏幕水平中心对称增长。
-- **固定位置**：始终停在屏幕顶部水平中央（工作区顶边 +10 DIP），不读取 `pos.json` 的历史位置，也不允许拖动改位；缩放默认 1.0，整体比旧版 1.15 略小。
+- **位置**：默认停在屏幕顶部水平中央（工作区顶边 +10 DIP）；按住岛身可拖动，松手把 `posX/posY`（DIP）写入 `%APPDATA%\DshIsland\settings.json`，重启回到上次位置；换屏或 DPI 变化自动夹回可视区，右键菜单或托盘「复位位置」恢复顶部居中。缩放默认 1.0，整体比旧版 1.15 略小。
 - 背景 `#FF0B0B0F` 不透明，1px 半透明描边，圆角 20；固定顶部中央、缩放默认 1.0（市场设置里的 scale 会被压到不超过 1.0）；优先读取包内 `island/dsh-island.settings.json`，不存在时尝试 `D:/dsh-data/dsh-island/settings.json`，均缺失则用默认值，不依赖插件市场目录。
 
-## 设置面板与四个开关（v15）
+## 托盘、拖动与完成提示（v1.5.0）
+- **托盘**：`System.Windows.Forms.NotifyIcon` + 16×16 状态圆点 HICON，颜色随状态（空闲绿 / 运行紫 / 暂停黄）；左键显示/隐藏，右键菜单含显隐、展开/收起、鼠标穿透、切换主题、复位位置、打开 Harness、退出。图标只在颜色变化时重建，旧 HICON 与 Icon 均释放，不随时间累积。
+- **拖动**：紧凑行与展开头部都可拖动，4px 阈值后才进入拖动，避免把单击误判为拖动；松手调 `Save-IslandPosition` 原子写 settings（保留其它未知键）。
+- **键盘**：窗口获得焦点后 `Esc` 收起展开态；Tab 焦点在按钮上有 `#7FB8FF` 描边。
+- **完成脉冲**：任务刚完成时状态点透明度 0.25↔1 脉冲 3 秒，设置项 `completionPulse` 默认开，可在设置页关闭。
+- **隐藏态省电**：`backgroundOnly` 隐藏时无条件停主刷新定时器；前台钩子不可用时启动 8 秒 `hiddenPollTimer`，回到前台立即停止并恢复主定时器。
+
+## 设置面板与五个开关（v15）
 - DSH 设置页的插件详情里新增「灵动岛 · 思考」设置卡（bundle `dsh-island-thinking`，设置卡注册在 `plugins.bundle.config` 插槽，key 为 `dsh-island-thinking`）。
-- 四个开关：**启用灵动岛**（关闭后立即结束灵动岛进程并记住；开启后重新拉起）、**仅在 DSH 处于后台时显示**（开启时 DSH 窗口可见且未被遮挡即视为前台，自动把窗口移到屏幕外；最小化、被其他窗口覆盖或切到其他应用时再恢复；关闭时始终可见）、**透明模式**（开启时背景半透明；切换后临时显示 5 秒）、**鼠标穿透**（开启后窗口加 `WS_EX_TRANSPARENT`，点击落到下层窗口；按 `Ctrl+Alt+I` 可切回交互，再按一次恢复；冲突时依次回退 `Ctrl+Alt+Shift+I`、`Ctrl+Alt+Shift+U`）。新安装默认：启用=开，仅在后台显示=开，透明模式=开，鼠标穿透=关。
-- 设置持久化在 `%APPDATA%\DshIsland\settings.json`：`{"enabled":true,"backgroundOnly":true,"transparent":true,"clickThrough":false}`；插件控制服务 `http://127.0.0.1:47913` 只监听回环，提供 `/state`、`/settings`、`/start`、`/stop`。
+- 五个开关：**启用灵动岛**（关闭后立即结束灵动岛进程并记住；开启后重新拉起）、**仅在 DSH 处于后台时显示**（开启时 DSH 窗口可见且未被遮挡即视为前台，自动把窗口移到屏幕外；最小化、被其他窗口覆盖或切到其他应用时再恢复；关闭时始终可见）、**透明模式**（开启时背景半透明；切换后临时显示 5 秒）、**鼠标穿透**（开启后窗口加 `WS_EX_TRANSPARENT`，点击落到下层窗口；按 `Ctrl+Alt+I` 可切回交互，再按一次恢复；冲突时依次回退 `Ctrl+Alt+Shift+I`、`Ctrl+Alt+Shift+U`）、**任务完成时脉冲提示**（默认开）。新安装默认：启用=开，仅在后台显示=开，透明模式=开，鼠标穿透=关，完成脉冲=开。
+- 设置持久化在 `%APPDATA%\DshIsland\settings.json`：`{"enabled":true,"backgroundOnly":true,"transparent":true,"clickThrough":false,"completionPulse":true}`，拖动后另有 `posX/posY`；插件控制服务 `http://127.0.0.1:47913` 只监听回环，提供 `/state`、`/settings`、`/start`、`/stop`。
 - 穿透热键优先由 `RegisterHotKey` 注册、`HwndSource` 的 `WM_HOTKEY` 处理；优先 `Ctrl+Alt+I`，若返回 1409 则回退 `Ctrl+Alt+Shift+I`，仍冲突再回退 `Ctrl+Alt+Shift+U`；三组都注册失败时每 120ms 轮询最后一组（`GetAsyncKeyState`，同时看按住位与“自上次以来按下过”位），并在调试日志记录实际组合；窗口关闭时注销，全部注册失败不影响启动。
 - 2026-12-13 实测：`backgroundOnly=true` 时 DSH 前台灵动岛窗口矩形 `top=-32768`（移出屏幕）；切到「设置」窗口 2.2s 后恢复为 `top=18`；切回 DSH 后再次 `top=-32768`。总开关关闭后实际岛进程计数 0，开启后恢复为 1。
 ## 暂停 / 继续

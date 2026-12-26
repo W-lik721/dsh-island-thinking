@@ -1,0 +1,7 @@
+{
+  "enabled": true,
+  "backgroundOnly": true,
+  "transparent": true,
+  "clickThrough": false,
+  "completionPulse": true
+}

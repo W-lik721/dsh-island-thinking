@@ -221,7 +221,7 @@ window.__ModuleLoader__.load({
         }
       };
 
-      const settings = data && data.settings ? data.settings : { enabled: true, backgroundOnly: true, transparent: true, clickThrough: false };
+      const settings = data && data.settings ? data.settings : { enabled: true, backgroundOnly: true, transparent: true, clickThrough: false, completionPulse: true };
       const running = Boolean(data && data.running);
 
       return h('div', { style: { display: 'flex', flexDirection: 'column', padding: '2px 0 4px' } },
@@ -245,6 +245,10 @@ window.__ModuleLoader__.load({
         h(SwitchRow, {
           label: '鼠标穿透', hint: '开启后点击会落到下层窗口，岛上的按钮暂时点不到；按 Ctrl+Alt+I 可切回交互，冲突时依次回退 Ctrl+Alt+Shift+I、Ctrl+Alt+Shift+U。',
           value: settings.clickThrough, disabled: busy, onChange: value => void update({ clickThrough: value }),
+        }),
+        h(SwitchRow, {
+          label: '任务完成时脉冲提示', hint: '任务刚完成时，岛上的状态点会闪烁 3 秒并变绿，方便你没盯着屏幕也能注意到。',
+          value: settings.completionPulse, disabled: busy, onChange: value => void update({ completionPulse: value }),
         }),
         h('div', { style: { marginTop: 16, paddingTop: 12, borderTop: '1px solid rgba(127,127,127,0.16)' } },
           h('div', { style: { fontSize: 12.5, fontWeight: 700, lineHeight: 1.5 } }, '思考视图'),
@@ -456,6 +460,8 @@ window.__ModuleLoader__.load({
     }
 
     // steer 走会话 prompt 的 steer 模式：打断当前轮。
+    // 跨打包边界：本文件跑在宿主渲染侧，看不到岛屿进程，'是否在跑/打断' 由控制服务 index.js 负责；
+    // 调整 ready 等待或 steer 语义时，请与 index.js 的 abortSession/ready 超时保持同步。
     async function sendPrompt(sessionId, text) {
       const sessions = resolveSessions();
       if (sessions === null) return { ok: false, message: L.steerUnavailable };

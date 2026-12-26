@@ -3,6 +3,7 @@ param([switch]$Smoke, [switch]$UiSmoke, [switch]$ClickThroughSmoke, [switch]$Cli
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 
 $DshHome = if ($env:DSH_HOME) { $env:DSH_HOME } else { 'D:/dsh-data' }
@@ -20,9 +21,18 @@ $script:IslandSelectionFile = Join-Path $StateDir 'sessions.json'
 . (Join-Path $PSScriptRoot 'DshIslandSessions.ps1')
 
 $script:lastSettingsMtime = [long]0
-$script:lastGoodSettings = [pscustomobject]@{ enabled = $true; backgroundOnly = $true; transparent = $true; clickThrough = $false; mtime = [long]0 }
+# 默认值与 index.js 共用同一份 island/defaults.json，避免两处漂移。
+$IslandDefaults = @{ enabled = $true; backgroundOnly = $true; transparent = $true; clickThrough = $false; completionPulse = $true }
+try {
+  $defPath = Join-Path $PSScriptRoot 'defaults.json'
+  if (Test-Path -LiteralPath $defPath) {
+    $def = Get-Content -LiteralPath $defPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    foreach ($k in @('enabled', 'backgroundOnly', 'transparent', 'clickThrough', 'completionPulse')) { if ($null -ne $def.$k) { $IslandDefaults[$k] = [bool]$def.$k } }
+  }
+} catch { }
+$script:lastGoodSettings = [pscustomobject]@{ enabled = $IslandDefaults.enabled; backgroundOnly = $IslandDefaults.backgroundOnly; transparent = $IslandDefaults.transparent; clickThrough = $IslandDefaults.clickThrough; completionPulse = $IslandDefaults.completionPulse; posX = $null; posY = $null; mtime = [long]0 }
 function Read-IslandSettings {
-  $res = [pscustomobject]@{ enabled = $script:lastGoodSettings.enabled; backgroundOnly = $script:lastGoodSettings.backgroundOnly; transparent = $script:lastGoodSettings.transparent; clickThrough = $script:lastGoodSettings.clickThrough; mtime = $script:lastGoodSettings.mtime }
+  $res = [pscustomobject]@{ enabled = $script:lastGoodSettings.enabled; backgroundOnly = $script:lastGoodSettings.backgroundOnly; transparent = $script:lastGoodSettings.transparent; clickThrough = $script:lastGoodSettings.clickThrough; completionPulse = $script:lastGoodSettings.completionPulse; posX = $script:lastGoodSettings.posX; posY = $script:lastGoodSettings.posY; mtime = $script:lastGoodSettings.mtime }
   try {
     if (Test-Path -LiteralPath $SettingsFile) {
       $mtime = [long](Get-Item -LiteralPath $SettingsFile).LastWriteTimeUtc.Ticks
@@ -37,6 +47,12 @@ function Read-IslandSettings {
       if ($r -and ($r.Value -is [bool])) { $res.transparent = [bool]$r.Value }
       $c = $o.PSObject.Properties['clickThrough']
       if ($c -and ($c.Value -is [bool])) { $res.clickThrough = [bool]$c.Value }
+      $cp = $o.PSObject.Properties['completionPulse']
+      if ($cp -and ($cp.Value -is [bool])) { $res.completionPulse = [bool]$cp.Value }
+      $px = $o.PSObject.Properties['posX']
+      if ($px -and (($px.Value -is [double]) -or ($px.Value -is [int]) -or ($px.Value -is [long]))) { $res.posX = [double]$px.Value }
+      $py = $o.PSObject.Properties['posY']
+      if ($py -and (($py.Value -is [double]) -or ($py.Value -is [int]) -or ($py.Value -is [long]))) { $res.posY = [double]$py.Value }
       $script:lastSettingsMtime = $mtime
       $script:lastGoodSettings = $res
     }
@@ -44,7 +60,7 @@ function Read-IslandSettings {
   return $res
 }
 if (-not (Test-Path -LiteralPath $SettingsFile)) {
-  try { (@{ enabled = $true; backgroundOnly = $true; transparent = $true; clickThrough = $false } | ConvertTo-Json) | Set-Content -LiteralPath $SettingsFile -Encoding UTF8 } catch { }
+  try { ($IslandDefaults | ConvertTo-Json) | Set-Content -LiteralPath $SettingsFile -Encoding UTF8 } catch { }
 }
 $script:islandSettings = Read-IslandSettings
 $script:islandHidden = $false
@@ -59,8 +75,15 @@ $script:hiddenTop = $null
 $script:winEventHook = [IntPtr]::Zero
 $script:winEventProc = $null
 $script:expandHideTimer = $null
-$script:acrylicOn = $false
-$script:lightTheme = $false
+$script:expandAnimating = $false
+$script:expandSettleTimer = $null
+$script:themeMode = 'auto'
+$script:appliedLight = $null
+$script:manualHidden = $false
+$script:restoreLeft = $null
+$script:restoreTop = $null
+$script:pulseActive = $false
+$script:restoringPos = $false
 function Write-IslandDebug([string]$msg) {
   if ($env:DSH_ISLAND_DEBUG -ne '1') { return }
   try {
@@ -107,8 +130,9 @@ public class W32 {
   [DllImport("user32.dll", SetLastError = true)] public static extern bool RegisterHotKey(IntPtr h, int id, int mods, int vk);
   [DllImport("user32.dll", SetLastError = true)] public static extern bool UnregisterHotKey(IntPtr h, int id);
   [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vk);
- [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
- [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
+  [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
+   [DllImport("user32.dll", SetLastError = true)] public static extern bool DestroyIcon(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
  [DllImport("kernel32.dll")] public static extern void Sleep(uint ms);
  public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
  public struct POINT { public int X; public int Y; }
@@ -209,17 +233,6 @@ public class W32 {
  public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
  public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
  public const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
- [DllImport("user32.dll")] public static extern int SetWindowCompositionAttribute(IntPtr hwnd, ref WINDOWCOMPOSITIONATTRIBDATA data);
- public struct WINDOWCOMPOSITIONATTRIBDATA { public int Attrib; public IntPtr pvData; public int cbData; }
- public struct ACCENTPOLICY { public int AccentState; public int AccentFlags; public int GradientColor; public int AnimationId; }
- public static bool SetAcrylic(IntPtr h, int state, uint gradient) {
-  if (h == IntPtr.Zero) { return false; }
-  var accent = new ACCENTPOLICY(); accent.AccentState = state; accent.AccentFlags = 2; accent.GradientColor = unchecked((int)gradient); accent.AnimationId = 0;
-  int size = Marshal.SizeOf(accent); IntPtr ptr = Marshal.AllocHGlobal(size); Marshal.StructureToPtr(accent, ptr, false);
-  var data = new WINDOWCOMPOSITIONATTRIBDATA(); data.Attrib = 19; data.pvData = ptr; data.cbData = size;
-  int hr = 0; try { hr = SetWindowCompositionAttribute(h, ref data); } finally { Marshal.FreeHGlobal(ptr); }
-  return hr != 0;
- }
  }
 
 public class CacheSignal {
@@ -663,7 +676,7 @@ function Invoke-IslandAbort {
       $s = Get-Snapshot
       $sid = if ($s) { [string]$s.sessionId } else { '' }
       $body = @{ sessionId = $sid } | ConvertTo-Json -Compress
-      $resp = Invoke-RestMethod -Uri ("http://127.0.0.1:$port/abort") -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 2
+      $resp = Invoke-RestMethod -Uri ("http://127.0.0.1:$port/abort") -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 5
       if ($resp -and $resp.ok) { return $true }
     }
   } catch { Write-IslandDebug ('abort api: ' + $_.Exception.Message) }
@@ -717,6 +730,10 @@ $xaml = @'
        <Trigger Property='IsMouseOver' Value='True'>
         <Setter TargetName='bd' Property='Opacity' Value='0.8'/>
        </Trigger>
+       <Trigger Property='IsKeyboardFocused' Value='True'>
+        <Setter TargetName='bd' Property='BorderThickness' Value='1'/>
+        <Setter TargetName='bd' Property='BorderBrush' Value='#7FB8FF'/>
+       </Trigger>
       </ControlTemplate.Triggers>
      </ControlTemplate>
     </Setter.Value>
@@ -759,7 +776,7 @@ $xaml = @'
        <ColumnDefinition Width='*'/>
        <ColumnDefinition Width='Auto'/>
       </Grid.ColumnDefinitions>
-      <StackPanel Orientation='Horizontal' VerticalAlignment='Center'>
+      <StackPanel x:Name='HeaderDrag' Orientation='Horizontal' VerticalAlignment='Center'>
        <Ellipse x:Name='HeaderDot' Width='7' Height='7' Fill='#64D2FF' Margin='0,0,7,0'/>
         <TextBlock x:Name='HeaderTitle' Text='空闲' FontSize='11' FontWeight='SemiBold' Foreground='#F5F5F7'/>
       </StackPanel>
@@ -870,6 +887,7 @@ $win = [Windows.Markup.XamlReader]::Load($reader)
 if ($env:DSH_ISLAND_WINDOW_TITLE) { $win.Title = $env:DSH_ISLAND_WINDOW_TITLE }
 $Root = $win.FindName('Root')
 $CompactRow = $win.FindName('CompactRow')
+$HeaderDrag = $win.FindName('HeaderDrag')
 $ScaleTf = $win.FindName('ScaleTf')
 $Whale = $win.FindName('Whale')
 $RingTrack = $win.FindName('RingTrack')
@@ -949,6 +967,42 @@ function Apply-IslandSkin([bool]$transparent) {
 }
 Apply-IslandSkin ([bool]$script:islandSettings.transparent)
 
+$script:tray = $null
+$script:trayMenu = $null
+$script:trayIconHandle = [IntPtr]::Zero
+$script:trayColor = ''
+function New-IslandTrayIcon([string]$hex) {
+  $bmp = New-Object System.Drawing.Bitmap 16, 16
+  $g = [System.Drawing.Graphics]::FromImage($bmp)
+  try {
+    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $g.Clear([System.Drawing.Color]::Transparent)
+    $brush = New-Object System.Drawing.SolidBrush ([System.Drawing.ColorTranslator]::FromHtml($hex))
+    $g.FillEllipse($brush, 1, 1, 14, 14)
+    $brush.Dispose()
+  } finally { $g.Dispose() }
+  $h = $bmp.GetHicon()
+  $icon = [System.Drawing.Icon]::FromHandle($h)
+  $bmp.Dispose()
+  return @{ Icon = $icon; Handle = $h }
+}
+function Update-IslandTray([string]$color, [string]$tip) {
+  if (-not $script:tray) { return }
+  try {
+    if ($color -and $color -ne $script:trayColor) {
+      $script:trayColor = $color
+      $newIcon = New-IslandTrayIcon $color
+      $oldIcon = $script:tray.Icon
+      $oldHandle = $script:trayIconHandle
+      $script:tray.Icon = $newIcon.Icon
+      $script:trayIconHandle = $newIcon.Handle
+      if ($oldIcon) { try { $oldIcon.Dispose() } catch { } }
+      if ($oldHandle -ne [IntPtr]::Zero) { try { [void][W32]::DestroyIcon($oldHandle) } catch { } }
+    }
+    if ($tip) { $script:tray.Text = ('灵动岛 · ' + $tip) }
+  } catch { }
+}
+
 $script:appliedClickThrough = $null
 function Apply-IslandClickThrough([bool]$on) {
   try {
@@ -965,7 +1019,7 @@ function Apply-IslandClickThrough([bool]$on) {
   }
 }
 
-function Save-IslandClickThroughFile([bool]$on) {
+function Save-IslandSettingsPatch([hashtable]$patch) {
   $tmp = $null
   try {
     $obj = @{}
@@ -973,21 +1027,25 @@ function Save-IslandClickThroughFile([bool]$on) {
       $o = Get-Content -LiteralPath $SettingsFile -Raw -Encoding UTF8 | ConvertFrom-Json
       foreach ($p in $o.PSObject.Properties) { $obj[$p.Name] = $p.Value }
     }
-    $obj['clickThrough'] = $on
+    foreach ($k in $patch.Keys) { $obj[$k] = $patch[$k] }
     $tmp = $SettingsFile + '.tmp-' + $PID
     ($obj | ConvertTo-Json) | Set-Content -LiteralPath $tmp -Encoding UTF8
     Move-Item -LiteralPath $tmp -Destination $SettingsFile -Force
     $tmp = $null
     $stamp = [long](Get-Item -LiteralPath $SettingsFile).LastWriteTimeUtc.Ticks
     $script:lastSettingsMtime = $stamp
-    $script:lastGoodSettings.clickThrough = $on
+    foreach ($k in $patch.Keys) { $script:lastGoodSettings.$k = $patch[$k] }
     $script:lastGoodSettings.mtime = $stamp
     return $true
   } catch {
-    Write-IslandDebug ('clickThrough save: ' + $_.Exception.Message)
+    Write-IslandDebug ('settings save: ' + $_.Exception.Message)
     if ($tmp) { try { Remove-Item -LiteralPath $tmp -Force } catch { } }
     return $false
   }
+}
+function Save-IslandClickThroughFile([bool]$on) { return Save-IslandSettingsPatch @{ clickThrough = $on } }
+function Save-IslandPosition([double]$x, [double]$y) {
+  return Save-IslandSettingsPatch @{ posX = [math]::Round($x, 1); posY = [math]::Round($y, 1) }
 }
 
 function Save-IslandClickThroughViaControl([bool]$on) {
@@ -1069,10 +1127,12 @@ function Register-IslandHotkey([IntPtr]$h) {
     }
     if (-not $registered) {
       Write-IslandDebug ('hotkey: register failed lastErr=' + $lastErr)
+      try { Set-IslandStatus '热键未注册（组合被占用）' } catch { }
       $script:hotkeyNextTry = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 5000
       return
     }
     Write-IslandDebug ('hotkey: registered ' + $script:activeHotkey)
+    try { Set-IslandStatus ('热键 ' + $script:activeHotkey) } catch { }
     $script:hotkeyNextTry = 0
     $script:hotkeyHwnd = $h
     $script:hwndSource = [System.Windows.Interop.HwndSource]::FromHwnd($h)
@@ -1241,13 +1301,20 @@ function Set-ExpandVisibility([bool]$on) {
   try {
     $P = [System.Windows.UIElement]::OpacityProperty
     if ($on) {
+      $script:expandAnimating = $true
       try { if ($script:expandHideTimer) { $script:expandHideTimer.Stop() } } catch { }
       if ($Expand.Visibility -ne 'Visible') { $Expand.Opacity = 0; $Expand.Visibility = 'Visible' }
       $a = New-Object System.Windows.Media.Animation.DoubleAnimation
       $a.To = 1.0; $a.Duration = [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(160))
       $Expand.BeginAnimation($P, $a)
+      if (-not $script:expandSettleTimer) {
+        $script:expandSettleTimer = New-Object System.Windows.Threading.DispatcherTimer
+        $script:expandSettleTimer.Interval = [TimeSpan]::FromMilliseconds(200)
+        $script:expandSettleTimer.Add_Tick({ try { $script:expandSettleTimer.Stop() } catch { }; $script:expandAnimating = $false; try { Center-Horizontal } catch { } })
+      }
+      $script:expandSettleTimer.Stop(); $script:expandSettleTimer.Start()
     } else {
-      if ($Expand.Visibility -ne 'Visible') { return }
+      if ($Expand.Visibility -ne 'Visible') { $script:expandAnimating = $false; return }
       $a = New-Object System.Windows.Media.Animation.DoubleAnimation
       $a.To = 0.0; $a.Duration = [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(130))
       $Expand.BeginAnimation($P, $a)
@@ -1256,6 +1323,7 @@ function Set-ExpandVisibility([bool]$on) {
         $script:expandHideTimer.Interval = [TimeSpan]::FromMilliseconds(145)
         $script:expandHideTimer.Add_Tick({
           try { $script:expandHideTimer.Stop() } catch { }
+          $script:expandAnimating = $false
           try { if ($Expand.Visibility -eq 'Visible' -and [double]$Expand.Opacity -lt 0.5) { $Expand.Visibility = 'Collapsed'; $Expand.Opacity = 0; Center-Soon } } catch { }
         })
       }
@@ -1266,6 +1334,16 @@ function Set-ExpandVisibility([bool]$on) {
 
 function Update-BackgroundVisibility([bool]$previewNow) {
   $cfg = $script:islandSettings
+  if ($script:manualHidden) {
+    if (-not $script:islandHidden) {
+      $script:islandHidden = $true
+      Hide-IslandWindow
+      try { [CacheSignal]::Stop() } catch { }
+      try { $timer.Stop() } catch { }
+      try { if ($script:hiddenPollTimer) { $script:hiddenPollTimer.Stop() } } catch { }
+    }
+    return
+  }
   if ($cfg.backgroundOnly) {
     $hDsh = Get-DshHwnd
     $fgNow = Test-DshInForeground $hDsh
@@ -1274,15 +1352,25 @@ function Update-BackgroundVisibility([bool]$previewNow) {
         $script:islandHidden = $true
         Hide-IslandWindow
         try { [CacheSignal]::Stop() } catch { }
-        if ($script:winEventHook -ne [IntPtr]::Zero) { try { $timer.Stop() } catch { } }
+        try { $timer.Stop() } catch { }
+        if ($script:winEventHook -eq [IntPtr]::Zero) { try { if ($script:hiddenPollTimer) { $script:hiddenPollTimer.Start() } } catch { } }
       }
     } elseif ($script:islandHidden) {
       $script:islandHidden = $false; Show-IslandWindow
-      if ($script:winEventHook -ne [IntPtr]::Zero) { try { if ($env:DSH_ISLAND_NO_TIMER -ne '1') { $timer.Start() } } catch { } }
+      try { if ($script:hiddenPollTimer) { $script:hiddenPollTimer.Stop() } } catch { }
+      try { if ($env:DSH_ISLAND_NO_TIMER -ne '1') { $timer.Start() } } catch { }
     }
   } elseif ($script:islandHidden) {
     $script:islandHidden = $false; Show-IslandWindow
   }
+}
+function Set-IslandManualHidden([bool]$on) {
+  $script:manualHidden = $on
+  if ($on) { Update-BackgroundVisibility $false; return }
+  $script:previewUntil = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 5000
+  if ($script:islandHidden) { $script:islandHidden = $false; Show-IslandWindow }
+  try { if ($env:DSH_ISLAND_NO_TIMER -ne '1') { $timer.Start() } } catch { }
+  try { Update-Island } catch { }
 }
 
 function Update-Island {
@@ -1367,6 +1455,23 @@ function Update-Island {
     $secondary = $(if ($hasTask) { $s.task + ' · 已用 ' + $elapsed } else { '正在处理' })
     $right = $(if ($hasTask -and $s.pct) { $s.pct } else { $elapsed })
   }
+  if ($script:islandSettings.completionPulse -ne $false) {
+    if ($showCompletion -and -not $script:pulseActive) {
+      $script:pulseActive = $true
+      try {
+        $pulse = New-Object System.Windows.Media.Animation.DoubleAnimation
+        $pulse.From = 0.25; $pulse.To = 1.0
+        $pulse.Duration = [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(400))
+        $pulse.AutoReverse = $true
+        $pulse.RepeatBehavior = [System.Windows.Media.Animation.RepeatBehavior]::new([TimeSpan]::FromSeconds(3))
+        $AccentDot.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $pulse)
+      } catch { }
+    } elseif (-not $showCompletion -and $script:pulseActive) {
+      $script:pulseActive = $false
+      try { $AccentDot.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null); $AccentDot.Opacity = 0.92 } catch { }
+    }
+  }
+  Update-IslandTray $uiColor $header
   $itemsSig = ''
   foreach ($it in @($s.items)) { $itemsSig += ($it.id + ':' + [int]$it.done + ';') }
   $linesSig = ''
@@ -1481,6 +1586,7 @@ function Reset-IslandRender {
   $script:prevTaskTotal = 0
   $script:prevTaskSessionId = ''
   $script:completionUntil = [long]0
+  $script:appliedLight = $null
 }
 function Schedule-IslandRefresh([int]$ms) {
   try {
@@ -1499,9 +1605,32 @@ function Schedule-IslandRefresh([int]$ms) {
   } catch { }
 }
 
-# 固定位置：紧凑行不再拖动。单击只切换展开/固定，位置始终由 Set-DefaultPosition 统一摆放。
+$script:dragStart = $null
+$script:dragMoved = $false
+function Attach-IslandDrag($el) {
+  if ($null -eq $el) { return }
+  $el.Add_MouseLeftButtonDown({ param($s, $e) $script:dragStart = [System.Windows.Input.Mouse]::GetPosition($win); $script:dragMoved = $false })
+  $el.Add_MouseMove({ param($s, $e)
+    if (($e.LeftButton -ne [System.Windows.Input.MouseButtonState]::Pressed) -or ($null -eq $script:dragStart)) { return }
+    $p = [System.Windows.Input.Mouse]::GetPosition($win)
+    if ($script:dragMoved -or (([math]::Abs($p.X - $script:dragStart.X) -le 4) -and ([math]::Abs($p.Y - $script:dragStart.Y) -le 4))) { return }
+    try { $hover.Stop() } catch { }
+    $script:dragMoved = $true
+    try { $win.DragMove() } catch { }
+    try {
+      $script:anchorCx = $win.Left + (Get-WinWidthDip) / 2
+      Clamp-IslandToScreen
+      [void](Save-IslandPosition $win.Left $win.Top)
+    } catch { }
+  })
+  $el.Add_MouseLeftButtonUp({ param($s, $e) $script:dragStart = $null })
+}
+Attach-IslandDrag $CompactRow
+Attach-IslandDrag $HeaderDrag
+# 单击只切换展开/固定；移动超过 4px 才算拖动，拖动后不触发单击。
 $CompactRow.Add_MouseLeftButtonUp({
   param($s, $e)
+  if ($script:dragMoved) { $script:dragMoved = $false; $e.Handled = $true; return }
   try {
     $script:pinned = -not $script:pinned
     $BtnCollapse.Visibility = $(if ($script:pinned) { 'Visible' } else { 'Collapsed' })
@@ -1510,6 +1639,7 @@ $CompactRow.Add_MouseLeftButtonUp({
       Set-ExpandVisibility $true; $CompactRow.Visibility = 'Collapsed'
       $script:lastExpandRenderedSig = ''
       try { Update-Island } catch { }
+      try { [void]$win.Focus(); [void]$BtnCollapse.Focus() } catch { }
     } else {
       Set-ExpandVisibility $false; $CompactRow.Visibility = 'Visible'
     }
@@ -1586,25 +1716,83 @@ $miExpand = Add-IslandMenuItem '展开/收起'
 $miExpand.Add_Click({ try { if ($script:pinned) { Collapse-Island } else { $script:pinned = $true; $BtnCollapse.Visibility = 'Visible'; Set-ExpandVisibility $true; $CompactRow.Visibility = 'Collapsed'; $script:lastExpandRenderedSig = ''; try { Update-Island } catch { }; Center-Soon } } catch { } })
 $miPen = Add-IslandMenuItem '鼠标穿透'
 $miPen.Add_Click({ try { Toggle-IslandClickThrough } catch { } })
-$miAcr = Add-IslandMenuItem '毛玻璃（实验）'
-$miAcr.Add_Click({ try { Apply-IslandAcrylic (-not $script:acrylicOn); $miAcr.Header = $(if ($script:acrylicOn) { '毛玻璃：开' } else { '毛玻璃：关' }) } catch { } })
-$miTheme = Add-IslandMenuItem '浅色主题（实验）'
-$miTheme.Add_Click({ try { $script:lightTheme = -not $script:lightTheme; if (-not $script:lightTheme) { $script:appliedTransparent = $null; Apply-IslandSkin ([bool]$script:islandSettings.transparent) }; Reset-IslandRender; try { Update-Island } catch { }; $miTheme.Header = $(if ($script:lightTheme) { '主题：浅' } else { '主题：深' }) } catch { } })
+$miTheme = Add-IslandMenuItem '主题：自动'
+$miTheme.Add_Click({ try {
+  $script:themeMode = switch ($script:themeMode) { 'auto' { 'light' } 'light' { 'dark' } default { 'auto' } }
+  $script:appliedLight = $null
+  Apply-IslandTheme
+  $miTheme.Header = '主题：' + $(switch ($script:themeMode) { 'auto' { '自动' } 'light' { '浅色' } default { '深色' } })
+} catch { } })
+$miReset = Add-IslandMenuItem '复位位置'
+$miReset.Add_Click({ try { Reset-IslandPosition } catch { } })
 $miOpen = Add-IslandMenuItem '打开 Harness'
 $miOpen.Add_Click({ try { [void](Activate-DshWindow) } catch { } })
 $miExit = Add-IslandMenuItem '退出灵动岛'
 $miExit.Add_Click({ try { $win.Close() } catch { } })
 $Root.ContextMenu = $script:islandMenu
+if (-not $Smoke -and -not $UiSmoke -and -not $ClickThroughSmoke -and -not $ClickThroughPollSmoke) {
+  try {
+    $script:trayMenu = New-Object System.Windows.Forms.ContextMenuStrip
+    $miTrayShow = $script:trayMenu.Items.Add('显示/隐藏灵动岛')
+    $miTrayShow.Add_Click({ try { Set-IslandManualHidden (-not $script:manualHidden) } catch { } })
+    $miTrayExpand = $script:trayMenu.Items.Add('展开/收起')
+    $miTrayExpand.Add_Click({ try {
+      if ($script:pinned) { Collapse-Island } else {
+        $script:manualHidden = $false
+        $script:previewUntil = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 5000
+        if ($script:islandHidden) { $script:islandHidden = $false; Show-IslandWindow }
+        $script:pinned = $true; $BtnCollapse.Visibility = 'Visible'
+        Set-ExpandVisibility $true; $CompactRow.Visibility = 'Collapsed'
+        $script:lastExpandRenderedSig = ''
+        try { Update-Island } catch { }
+      }
+    } catch { } })
+    $miTrayPen = $script:trayMenu.Items.Add('鼠标穿透')
+    $miTrayPen.Add_Click({ try { Toggle-IslandClickThrough } catch { } })
+    $miTrayTheme = $script:trayMenu.Items.Add('切换主题')
+    $miTrayTheme.Add_Click({ try {
+      $script:themeMode = switch ($script:themeMode) { 'auto' { 'light' } 'light' { 'dark' } default { 'auto' } }
+      $script:appliedLight = $null
+      Apply-IslandTheme
+    } catch { } })
+    $miTrayReset = $script:trayMenu.Items.Add('复位位置')
+    $miTrayReset.Add_Click({ try { Reset-IslandPosition } catch { } })
+    $miTrayOpen = $script:trayMenu.Items.Add('打开 Harness')
+    $miTrayOpen.Add_Click({ try { [void](Activate-DshWindow) } catch { } })
+    $miTrayExit = $script:trayMenu.Items.Add('退出灵动岛')
+    $miTrayExit.Add_Click({ try { $win.Close() } catch { } })
+    $script:tray = New-Object System.Windows.Forms.NotifyIcon
+    $script:tray.ContextMenuStrip = $script:trayMenu
+    $script:tray.Text = '灵动岛'
+    $t0 = New-IslandTrayIcon '#64D2FF'
+    $script:tray.Icon = $t0.Icon
+    $script:trayIconHandle = $t0.Handle
+    $script:trayColor = '#64D2FF'
+    $script:tray.Visible = $true
+    $script:tray.Add_MouseClick({ param($s, $e) try { if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) { Set-IslandManualHidden (-not $script:manualHidden) } } catch { } })
+  } catch { Write-IslandDebug ('tray: ' + $_.Exception.Message) }
+}
 $timer = New-Object System.Windows.Threading.DispatcherTimer
 $timerMs = 2000
 if ($env:DSH_ISLAND_INTERVAL_MS) { try { $timerMs = [int]$env:DSH_ISLAND_INTERVAL_MS } catch { } }
 $timerMs = [Math]::Max(500, [Math]::Min(10000, $timerMs))
 $timer.Interval = [TimeSpan]::FromMilliseconds($timerMs)
 $timer.Add_Tick({ try { Update-Island } catch { Write-IslandDebug ('timer update: ' + $_.Exception.Message) } })
+$script:hiddenPollTimer = New-Object System.Windows.Threading.DispatcherTimer
+$script:hiddenPollTimer.Interval = [TimeSpan]::FromMilliseconds(8000)
+$script:hiddenPollTimer.Add_Tick({ try { Update-Island } catch { } })
 $hotkeyTimer = New-Object System.Windows.Threading.DispatcherTimer
 $hotkeyTimer.Interval = [TimeSpan]::FromMilliseconds(120)
 $hotkeyTimer.Add_Tick({ try { Test-IslandHotkeyPoll } catch { Write-IslandDebug ('hotkey poll timer: ' + $_.Exception.Message) } })
-$win.Add_Closed({ try { $timer.Stop(); $hotkeyTimer.Stop(); if ($null -ne $script:refreshTimer) { $script:refreshTimer.Stop() }; [CacheSignal]::Stop(); Unregister-IslandHotkey; if ($script:winEventHook -ne [IntPtr]::Zero) { [void][W32]::UnhookWinEvent($script:winEventHook); $script:winEventHook = [IntPtr]::Zero } } catch { } })
+$win.Add_Closed({ try {
+  $timer.Stop(); $hotkeyTimer.Stop()
+  try { if ($script:hiddenPollTimer) { $script:hiddenPollTimer.Stop() } } catch { }
+  if ($null -ne $script:refreshTimer) { $script:refreshTimer.Stop() }
+  [CacheSignal]::Stop(); Unregister-IslandHotkey
+  if ($script:winEventHook -ne [IntPtr]::Zero) { [void][W32]::UnhookWinEvent($script:winEventHook); $script:winEventHook = [IntPtr]::Zero }
+  if ($script:tray) { try { $script:tray.Visible = $false; $script:tray.Dispose() } catch { }; $script:tray = $null }
+  if ($script:trayIconHandle -ne [IntPtr]::Zero) { try { [void][W32]::DestroyIcon($script:trayIconHandle) } catch { }; $script:trayIconHandle = [IntPtr]::Zero }
+} catch { } })
 
 $AccentDot.Opacity = 0.92
 
@@ -1691,31 +1879,48 @@ function Set-DefaultPosition {
   $win.Top = $top + 10
   Center-Horizontal
 }
+function Reset-IslandPosition {
+  [void](Save-IslandSettingsPatch @{ posX = $null; posY = $null })
+  $script:anchorCx = $null
+  Set-DefaultPosition
+  Clamp-IslandToScreen
+  Center-Soon
+}
 
-function Apply-IslandAcrylic([bool]$on) {
-  try {
-    $h = [System.Windows.Interop.WindowInteropHelper]::new($win).Handle
-    if ($h -eq [IntPtr]::Zero) { return }
-    if ($on) { [void][W32]::SetAcrylic($h, 4, [uint32]0xCC202028) }
-    else { [void][W32]::SetAcrylic($h, 0, 0) }
-    $script:acrylicOn = $on
-  } catch { Write-IslandDebug ('acrylic: ' + $_.Exception.Message) }
+function Get-SystemLightTheme {
+  try { return (([int](Get-ItemPropertyValue -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name AppsUseLightTheme -ErrorAction Stop)) -ne 0) } catch { return $false }
 }
 function Apply-IslandTheme {
   try {
-    if (-not $script:lightTheme) { return }
-    Set-Brush $Root 'Background' '#F2F2F2F7'
-    Set-Brush $Root 'BorderBrush' '#26000000'
-    foreach ($el in @($PrimaryText, $IdleClock, $IdleTurns, $IdleTools, $IdleTokens, $IdleTime, $SessionTitle, $ContextText, $StepText, $ModelText, $HeaderTitle)) { Set-Brush $el 'Foreground' '#1C1C1E' }
-    foreach ($el in @($SecondaryText, $IdleDate, $ContextLabel)) { Set-Brush $el 'Foreground' '#6C6C70' }
+    $light = ($script:themeMode -eq 'light') -or ($script:themeMode -eq 'auto' -and (Get-SystemLightTheme))
+    if ($light -eq $script:appliedLight) { return }
+    $script:appliedLight = $light
+    if ($light) {
+      Set-Brush $Root 'Background' '#F2F2F2F7'
+      Set-Brush $Root 'BorderBrush' '#26000000'
+      foreach ($el in @($PrimaryText, $IdleClock, $IdleTurns, $IdleTools, $IdleTokens, $IdleTime, $SessionTitle, $ContextText, $StepText, $ModelText, $HeaderTitle)) { Set-Brush $el 'Foreground' '#1C1C1E' }
+      foreach ($el in @($SecondaryText, $IdleDate, $ContextLabel)) { Set-Brush $el 'Foreground' '#6C6C70' }
+    } else {
+      $script:appliedTransparent = $null
+      Apply-IslandSkin ([bool]$script:islandSettings.transparent)
+    }
   } catch { }
 }
 $win.Add_SizeChanged({
+  if ($script:expandAnimating -or $script:restoringPos) { return }
   Center-Soon
 })
 $win.Add_DpiChanged({
   param($s, $e)
-  try { Reset-IslandRender; Set-DefaultPosition; Clamp-IslandToScreen; try { Update-Island } catch { } } catch { }
+  try {
+    Reset-IslandRender
+    if ($null -ne $script:anchorCx) { Clamp-IslandToScreen; Center-Horizontal } else { Set-DefaultPosition }
+    try { Update-Island } catch { }
+  } catch { }
+})
+$win.Add_PreviewKeyDown({
+  param($s, $e)
+  try { if ($e.Key -eq [System.Windows.Input.Key]::Escape) { Collapse-Island; $e.Handled = $true } } catch { }
 })
 
 $script:positioned = $false
@@ -1749,9 +1954,13 @@ $win.Add_Loaded({
       }
     }
   } catch { Write-IslandDebug ('toolwindow: ' + $_.Exception.Message) }
-  # 固定位置：忽略历史 pos.json，始终按屏幕顶部水平中央摆放。
+  # 默认屏幕顶部水平居中；上次拖动过则记下来，等 ContentRendered 用真实宽度恢复。
   Set-DefaultPosition
   Clamp-IslandToScreen
+  $script:restoreLeft = $null
+  $savedX = $script:islandSettings.posX
+  $savedY = $script:islandSettings.posY
+  if (($null -ne $savedX) -and ($null -ne $savedY)) { $script:restoreLeft = [double]$savedX; $script:restoreTop = [double]$savedY }
   if ($env:DSH_ISLAND_NO_TIMER -ne '1') {
     try { Update-Island } catch { }
     $timer.Start()
@@ -1761,7 +1970,25 @@ $win.Add_Loaded({
 $win.Add_ContentRendered({
   if (-not $script:positioned) {
     $script:positioned = $true
-    if ($null -eq $script:anchorCx) { Set-DefaultPosition } else { Center-Horizontal }
+    $restored = $false
+    if ($null -ne $script:restoreLeft) {
+      $vl = [System.Windows.SystemParameters]::VirtualScreenLeft; $vt = [System.Windows.SystemParameters]::VirtualScreenTop
+      $vw = [System.Windows.SystemParameters]::VirtualScreenWidth; $vh = [System.Windows.SystemParameters]::VirtualScreenHeight
+      $x = [double]$script:restoreLeft; $y = [double]$script:restoreTop
+      if (($x -gt ($vl - 200)) -and ($x -lt ($vl + $vw - 40)) -and ($y -gt ($vt - 60)) -and ($y -lt ($vt + $vh - 40))) {
+        $script:restoringPos = $true
+        $script:anchorCx = $x + (Get-WinWidthDip) / 2
+        $win.Left = $x; $win.Top = $y
+        $restored = $true
+        $settle = New-Object System.Windows.Threading.DispatcherTimer
+        $settle.Interval = [TimeSpan]::FromMilliseconds(400)
+        $settle.Add_Tick({ try { $settle.Stop(); $script:restoringPos = $false } catch { } })
+        $settle.Start()
+      }
+      $script:restoreLeft = $null
+    }
+    if (-not $restored) { if ($null -eq $script:anchorCx) { Set-DefaultPosition } else { Center-Horizontal } }
+    Clamp-IslandToScreen
   }
   try {
     $hHot = [System.Windows.Interop.WindowInteropHelper]::new($win).Handle

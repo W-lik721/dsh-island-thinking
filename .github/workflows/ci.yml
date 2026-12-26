@@ -42,18 +42,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check DshIsland.ps1 syntax
+      - name: Check island PowerShell syntax
         shell: pwsh
         run: |
           $tokens = $null
           $errs = $null
-          $file = (Resolve-Path 'island/DshIsland.ps1').Path
-          [System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$tokens, [ref]$errs) | Out-Null
-          if ($errs.Count -ne 0) {
-            $errs | Format-List | Out-String | Write-Host
-            exit 1
+          $bad = 0
+          Get-ChildItem island/*.ps1 | ForEach-Object {
+            $tokens = $null
+            $errs = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errs) | Out-Null
+            if ($errs.Count -ne 0) {
+              $errs | Format-List | Out-String | Write-Host
+              $bad++
+            } else {
+              Write-Host "Syntax OK $($_.Name) ($($tokens.Count) tokens)"
+            }
           }
-          Write-Host "Syntax OK ($($tokens.Count) tokens)"
+          if ($bad -ne 0) { exit 1 }
 
       - name: Smoke
         shell: pwsh

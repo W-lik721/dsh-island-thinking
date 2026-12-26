@@ -37,8 +37,9 @@ try {
     && sessions.includes('$scope.Archived.ContainsKey($sid)');
   checks.titlePrefersLiveValue = sessions.includes('if ($rows.title -and $rows.title.val) { $title = [string]$rows.title.val }')
     && sessions.includes('if (-not $title -and $rows.titleSnapshot');
-  checks.fixedPosition = text.includes('$script:cfgScale = 1.0') && !text.includes('$script:cfgPos = ')
-    && text.includes('$CompactRow.Add_MouseLeftButtonUp') && !text.includes('$win.DragMove()')
+  checks.dragAndPosition = text.includes('$script:cfgScale = 1.0') && !text.includes('$script:cfgPos = ')
+    && text.includes('$CompactRow.Add_MouseLeftButtonUp') && text.includes('$win.DragMove()')
+    && text.includes('Save-IslandPosition') && text.includes('Reset-IslandPosition')
     && text.includes('Set-DefaultPosition');
   checks.foregroundUsesExposure = text.includes('$exposed = [W32]::IsWindowExposed($h)') && text.includes('return $exposed');
   checks.collapseControl = text.includes("x:Name='BtnCollapse'") && text.includes('$BtnCollapse.Add_Click') && text.includes('function Collapse-Island');

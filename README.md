@@ -6,12 +6,15 @@ Windows 桌面置顶灵动岛插件，用于把 DeepSeek Harness（DSH）会话�
 
 ## 功能
 
-- 桌面置顶胶囊窗口：紧凑态显示当前动作、状态点和任务百分比；悬停展开完整旁白、进度条、任务文本与操作按钮。
+- 桌面置顶胶囊窗口：紧凑态显示当前动作、状态点和任务百分比；悬停展开完整旁白、进度条、任务文本与操作按钮；按住岛身可拖动改位置并记忆，重启回到原处。
 - 思考面板与思考 Dock：展示工具调用旁白和每步思考原文；`thinking/thoughts.json` 可补充中文一句话摘要。
 - 任务进度：读取 DSH 任务卡投影，按 goal / acceptance 项计算完成比例。
 - 今日统计：显示当天会话数、工具调用数和活跃时长。
-- 交互：暂停/继续、打断当前生成、跳转回 DSH 窗口。
-- DSH 设置页：在「设置 → 灵动岛」中控制启用、仅后台显示、透明度、思考标签页与时间轴行数。
+- 交互：暂停/继续、打断当前生成、跳转回 DSH 窗口；Esc 收起展开态，Tab 焦点在按钮上有描边反馈。
+- 托盘常驻：托盘圆点随状态变色（空闲绿 / 运行紫 / 暂停黄），左键显示/隐藏，右键菜单含显隐、展开/收起、鼠标穿透、主题、复位位置、打开 Harness、退出。
+- 完成提示：任务刚完成时状态点绿色脉冲 3 秒，可在设置中关闭。
+- 隐藏态省电：仅在后台显示且处于隐藏状态时暂停刷新；前台钩子不可用时改为 8 秒一次低频检查，回到前台立即显示。
+- DSH 设置页：在「设置 → 灵动岛」中控制启用、仅后台显示、透明度、鼠标穿透、任务完成脉冲、思考标签页与时间轴行数。
 
 ## 目录结构
 
@@ -23,6 +26,7 @@ dsh-island-control/
 ├─ island/
 │  ├─ DshIsland.ps1             # WPF 桌面小窗
 │  ├─ DshIslandSessions.ps1     # 会话投影读取与轻量解析
+│  ├─ defaults.json             # 岛侧默认设置（与插件侧共用）
 │  ├─ start.vbs / stop.cmd      # 启动与停止
 │  └─ deepseek.svg
 ├─ thinking/
@@ -55,6 +59,7 @@ dsh-island-control/
 node --check index.js
 node --check client.js
 node test-settings-render.mjs
+node test-island-tray-drag.mjs
 pwsh -NoProfile -File island/DshIsland.ps1 -Smoke
 ```
 

@@ -11,7 +11,11 @@ A Windows always-on-top desktop "dynamic island" plugin that surfaces a DeepSeek
 - **Settings**: control the island from the DSH Web settings page (Settings → Island), shared with the desktop window.
 - **States (three states)**: idle, executing code, and executing tools are distinguished by state color and label; task progress is computed from the DSH task-card projection (goal / acceptance items).
 - **Today's statistics**: sessions, tool calls and active time for the current day.
-- **Interaction**: pause/resume, interrupt the current generation, jump back to the DSH window.
+- **Interaction**: pause/resume, interrupt the current generation, jump back to the DSH window; Esc collapses the expanded state and Tab focus is outlined on buttons.
+- **Drag and position memory**: drag the island to move it; the position is stored in settings and restored on restart, clamped back into the visible area when displays or DPI change, and reset to top-center from the menu.
+- **Tray icon**: a status dot in the system tray (idle green / running purple / paused yellow); left click toggles the island, right click opens a menu with show/hide, expand/collapse, click-through, theme, reset position, open Harness and exit.
+- **Completion pulse**: the status dot pulses green for 3 seconds when a task completes; can be disabled in settings.
+- **Hidden-state economy**: refresh stops while hidden in background-only mode; when the foreground hook is unavailable it falls back to an 8-second low-frequency check and restores instantly when DSH returns to the foreground.
 
 ### Performance
 
@@ -48,8 +52,9 @@ The bundle registration lives in [`cordis.patch.yml`](cordis.patch.yml):
 | --- | --- | --- |
 | `enabled` | `true` | Master switch. Enable or disable the desktop island entirely. |
 | `backgroundOnly` | `true` | Only show the island when DSH is in the background; hide it while DSH is focused. |
-| `transparent` | `true` | Transparent mode with an Acrylic (frosted-glass) backplate. |
+| `transparent` | `true` | Semi-transparent backplate (`#B32A2A33`) instead of the opaque dark one. |
 | `clickThrough` | `false` | Mouse click-through: let clicks pass through the island to the windows behind it. |
+| `completionPulse` | `true` | Pulse the status dot for 3 seconds when a task completes. |
 
 ## State colors
 
@@ -65,6 +70,7 @@ The bundle registration lives in [`cordis.patch.yml`](cordis.patch.yml):
 node --check index.js
 node --check client.js
 node test-settings-render.mjs
+node test-island-tray-drag.mjs
 pwsh -NoProfile -File island/DshIsland.ps1 -Smoke
 ```
 
