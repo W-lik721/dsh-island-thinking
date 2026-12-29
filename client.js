@@ -807,16 +807,13 @@ window.__ModuleLoader__.load({
       }
     }
 
-    // 只在测试进程里挂纯函数（普通加载时返回值与 0.7.2 完全一致）
-    const __test = globalThis.__DSH_THINKING_VIEW_TEST__ === true ? { timelineOf, zhText, sendPrompt } : null;
-    return __test === null ? { apply, inject } : { apply, inject, __test };
+    return { apply, inject };
     })();
 
     const applyCombined = ctx => {
       try { island.apply(ctx); } catch (error) { console.error('[dsh-island-thinking] island apply failed:', error && error.message); }
       try { thinking.apply(ctx); } catch (error) { console.error('[dsh-island-thinking] thinking apply failed:', error && error.message); }
     };
-    const __test = globalThis.__DSH_ISLAND_MERGED_TEST__ === true ? { island, thinking } : null;
-    return __test === null ? { inject: ['slots'], apply: applyCombined } : { inject: ['slots'], apply: applyCombined, __test };
+    return { inject: ['slots'], apply: applyCombined };
   },
 });

@@ -37,12 +37,12 @@ const PID_FILE = path.join(STATE_DIR, 'island-pids.json');
 const DEFAULTS = (() => { try { const r = JSON.parse(fs.readFileSync(path.join(MODULE_DIR, 'island', 'defaults.json'), 'utf8')); return { enabled: r.enabled !== false, backgroundOnly: r.backgroundOnly !== false, transparent: r.transparent !== false, clickThrough: r.clickThrough === true, completionPulse: r.completionPulse !== false }; } catch { return { enabled: true, backgroundOnly: true, transparent: true, clickThrough: false, completionPulse: true }; } })();
 const WATCHDOG_MS = Math.max(1000, Number(process.env.DSH_ISLAND_WATCHDOG_MS || 3000));
 const START_COOLDOWN_MS = Math.max(0, Number(process.env.DSH_ISLAND_START_COOLDOWN_MS || 2000));
-const STOP_WAIT_MS = Math.max(1000, Number(process.env.DSH_ISLAND_STOP_WAIT_MS || 5000));
-const MAX_BODY_BYTES = Math.max(1024, Number(process.env.DSH_ISLAND_MAX_BODY_BYTES || 16384));
+const STOP_WAIT_MS = 5000;
+const MAX_BODY_BYTES = 16384;
 const PROJECTION_TIMEOUT_MS = Math.max(50, Number(process.env.DSH_ISLAND_PROJECTION_TIMEOUT_MS || 1500));
 const STALE_SWEEP_MS = Math.max(10000, Number(process.env.DSH_ISLAND_STALE_SWEEP_MS || 60000));
 const LISTEN_RETRY_MS = 1500;
-const DISCOVERY_TTL_MS = Math.max(5000, Number(process.env.DSH_ISLAND_DISCOVERY_TTL_MS || 20000));
+const DISCOVERY_TTL_MS = 20000;
 
 function withThinkingProjections(ctx, timeoutMs = PROJECTION_TIMEOUT_MS) {
   return new Promise(resolve => {
@@ -182,21 +182,19 @@ function killPid(pid, signal = 'SIGTERM') {
   try { process.kill(pid, signal); } catch { /* 已退出或无权限 */ }
 }
 
-function psLiteral(value) {
-  return "'" + String(value).replace(/'/g, "''") + "'";
+// 五个布尔开关的唯一归一化入口：缺字段或类型不对就落回 defaults.json 的值。
+function normalizeSettings(raw) {
+  const source = raw && typeof raw === 'object' ? raw : {};
+  const value = {};
+  for (const key of Object.keys(DEFAULTS)) {
+    value[key] = typeof source[key] === 'boolean' ? source[key] : DEFAULTS[key];
+  }
+  return value;
 }
 
 function readSettings() {
   try {
-    const raw = fs.readFileSync(SETTINGS_FILE, 'utf8');
-    const value = JSON.parse(raw);
-    return {
-      enabled: typeof value.enabled === 'boolean' ? value.enabled : DEFAULTS.enabled,
-      backgroundOnly: typeof value.backgroundOnly === 'boolean' ? value.backgroundOnly : DEFAULTS.backgroundOnly,
-      transparent: typeof value.transparent === 'boolean' ? value.transparent : DEFAULTS.transparent,
-      clickThrough: typeof value.clickThrough === 'boolean' ? value.clickThrough : DEFAULTS.clickThrough,
-      completionPulse: typeof value.completionPulse === 'boolean' ? value.completionPulse : DEFAULTS.completionPulse,
-    };
+    return normalizeSettings(JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8')));
   } catch {
     return { ...DEFAULTS };
   }
@@ -206,14 +204,7 @@ function writeSettings(next) {
   fs.mkdirSync(STATE_DIR, { recursive: true });
   let prev = {};
   try { const raw = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8')); if (raw && typeof raw === 'object') prev = raw; } catch {}
-  const value = {
-    ...prev,
-    enabled: typeof next.enabled === 'boolean' ? next.enabled : DEFAULTS.enabled,
-    backgroundOnly: typeof next.backgroundOnly === 'boolean' ? next.backgroundOnly : DEFAULTS.backgroundOnly,
-    transparent: typeof next.transparent === 'boolean' ? next.transparent : DEFAULTS.transparent,
-    clickThrough: typeof next.clickThrough === 'boolean' ? next.clickThrough : DEFAULTS.clickThrough,
-    completionPulse: typeof next.completionPulse === 'boolean' ? next.completionPulse : DEFAULTS.completionPulse,
-  };
+  const value = { ...prev, ...normalizeSettings(next) };
   const temp = SETTINGS_FILE + '.tmp-' + process.pid + '-' + Date.now();
   fs.writeFileSync(temp, JSON.stringify(value, null, 2) + '\n', 'utf8');
   try {
@@ -231,7 +222,7 @@ function ensureSettings() {
 }
 
 function buildPidScript({ stale = false } = {}) {
-  const target = psLiteral(ISLAND_SCRIPT);
+  const target = "'" + String(ISLAND_SCRIPT).replace(/'/g, "''") + "'";
   const base = "Get-CimInstance Win32_Process -Filter \"Name='pwsh.exe'\" | Where-Object { $_.CommandLine -and $_.CommandLine -match '-File\\s+.*DshIsland\\.ps1' -and $_.CommandLine -notmatch '-Command\\s'";
   if (stale) {
     return base + " -and (-not $_.CommandLine.Contains(" + target + ")) } | Select-Object -ExpandProperty ProcessId";

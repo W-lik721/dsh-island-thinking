@@ -9,7 +9,7 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-island-settings-'));
 const code = fs.readFileSync(path.join(source, 'index.js'), 'utf8');
 const defaultsStart = code.indexOf('const DEFAULTS =');
 const defaultsEnd = code.indexOf(String.fromCharCode(10), defaultsStart);
-const settingsStart = code.indexOf('function readSettings');
+const settingsStart = code.indexOf('function normalizeSettings');
 const settingsEnd = code.indexOf('function buildPidScript');
 if (defaultsStart < 0 || defaultsEnd < 0 || settingsStart < 0 || settingsEnd <= settingsStart) throw new Error('settings block not found');
 const defaultsLine = code.slice(defaultsStart, defaultsEnd);

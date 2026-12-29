@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.4] - 2026-12-29
+
+### Changed
+
+- 设置归一化收成单一入口：`index.js` 的 `readSettings` / `writeSettings` 原本各抄一遍五字段 `typeof ... === 'boolean'` 映射，现统一为 `normalizeSettings(raw)`；`test-settings-normalize.mjs` 的源码切片锚点随之前移到该函数，断言未改。
+- 删掉投影中三个零消费字段：`thinking/lib/projection.mjs` 的 `view.turns`（client.js 自己按 segment 重算）、`latestThought`、`thoughtAt`（全仓库无读取），以及只服务 `turns` 的 `byTurn` 累加循环。
+- `island/DshIsland.ps1` 的 `Read-IslandSettings` 基线拷贝改用 `PSObject.Copy()`，8 字段表只在初始化 `lastGoodSettings` 时维护一处，避免两处漂移。
+- 删掉 `client.js` 两个零引用测试钩子（`globalThis.__DSH_THINKING_VIEW_TEST__` / `__DSH_ISLAND_MERGED_TEST__`）：返回值恒为 `{ apply, inject }` / `{ inject: ['slots'], apply: applyCombined }`，不再拼 `__test`。
+- `index.js` 删掉只有一个调用点的 `psLiteral` 工厂，`buildPidScript` 内联单引号转义。
+- `index.js` 三个从来没人设置的环境变量（`DSH_ISLAND_STOP_WAIT_MS` / `DSH_ISLAND_MAX_BODY_BYTES` / `DSH_ISLAND_DISCOVERY_TTL_MS`）改为常量；`island/README.md` 明确写成「可调」的 `PROJECTION_TIMEOUT_MS`、`STALE_SWEEP_MS` 保持不变。
+
 ## [1.5.3] - 2026-12-29
 
 ### Fixed

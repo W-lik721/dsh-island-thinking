@@ -32,7 +32,8 @@ try {
 } catch { }
 $script:lastGoodSettings = [pscustomobject]@{ enabled = $IslandDefaults.enabled; backgroundOnly = $IslandDefaults.backgroundOnly; transparent = $IslandDefaults.transparent; clickThrough = $IslandDefaults.clickThrough; completionPulse = $IslandDefaults.completionPulse; posX = $null; posY = $null; mtime = [long]0 }
 function Read-IslandSettings {
-  $res = [pscustomobject]@{ enabled = $script:lastGoodSettings.enabled; backgroundOnly = $script:lastGoodSettings.backgroundOnly; transparent = $script:lastGoodSettings.transparent; clickThrough = $script:lastGoodSettings.clickThrough; completionPulse = $script:lastGoodSettings.completionPulse; posX = $script:lastGoodSettings.posX; posY = $script:lastGoodSettings.posY; mtime = $script:lastGoodSettings.mtime }
+  # 拷贝上一份好值做基线；8 个字段的表只在初始化 lastGoodSettings 时维护一次，避免两处漂移。
+  $res = $script:lastGoodSettings.PSObject.Copy()
   try {
     if (Test-Path -LiteralPath $SettingsFile) {
       $mtime = [long](Get-Item -LiteralPath $SettingsFile).LastWriteTimeUtc.Ticks

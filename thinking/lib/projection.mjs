@@ -583,14 +583,6 @@ export function viewOf(state) {
   const lines = Array.isArray(state?.lines) ? state.lines : [];
   const totalChars = steps.reduce((sum, row) => sum + row.chars, 0);
 
-  const byTurn = new Map();
-  for (const row of steps) {
-    const entry = byTurn.get(row.turn) ?? { turn: row.turn, chars: 0, count: 0 };
-    entry.chars += row.chars;
-    entry.count += 1;
-    byTurn.set(row.turn, entry);
-  }
-
   const tail = steps.slice(-MAX_WIRE_STEPS);
 
   // 「此刻」只看本轮开始之后的旁白：上一轮最后一条不能挂在新一轮头上
@@ -609,8 +601,6 @@ export function viewOf(state) {
     const zh = notes[row.turn + ':' + row.step];
     if (typeof zh === 'string' && zh !== '') rows.push({ turn: row.turn, step: row.step, at: row.at, zh });
   }
-  const latestThought = rows.length === 0 ? null : rows[rows.length - 1];
-
   // 后台记账轮：本轮只有 mnemon_* 这类宿主自起的动作，且还没真正干活 → 不当成"正在做什么"。
   // 否则一轮结束宿主立刻起后台轮，dock 会闪一句「正在收子代理结果」，看着像没结束。
   const cursor = asInt(state?.turnCursor, 0);
@@ -624,8 +614,6 @@ export function viewOf(state) {
     turn: cursor,
     turnWork: state?.turnWork === true,
     thoughts: rows.slice(-MAX_WIRE_LINES).reverse(),
-    latestThought,
-    thoughtAt: thoughts.generatedAt,
     count: steps.length,
     totalChars,
     lastTurn: steps.length > 0 ? steps[steps.length - 1].turn : 0,
@@ -637,7 +625,6 @@ export function viewOf(state) {
       at: Number.isSafeInteger(line.at) ? line.at : null,
       turn: Number.isSafeInteger(line.turn) ? line.turn : null,
     })),
-    turns: [...byTurn.values()].sort((a, b) => a.turn - b.turn),
     recent: tail.map(row => ({
       turn: row.turn,
       step: row.step,
@@ -653,7 +640,7 @@ export function viewOf(state) {
 
 export function parseView(value) {
   if (!isRecord(value) || !Array.isArray(value.recent)) {
-    return { v: 5, count: 0, totalChars: 0, turns: [], recent: [], omitted: 0, narration: null, lines: [], quiet: false, turn: 0, turnWork: false };
+    return { v: 5, count: 0, totalChars: 0, recent: [], omitted: 0, narration: null, lines: [], quiet: false, turn: 0, turnWork: false };
   }
   return value;
 }
