@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.3] - 2026-12-29
+
+### Fixed
+
+- 已关闭的任务卡仍被当成进行中的计划渲染：岛侧只读 `deepPtcTask.versions[-1].items`，不看 `closed` 与 `draft`，卡片关闭后（如本会话已完成的 10 项计划）紧凑态长期挂着 0% 进度环，展开面板显示过期的「计划进度 0/10 · 0%」和「下一步」。现对齐宿主 `dsh-deep-ptc-mode/lib/tasks/task-state.mjs` 语义：`closed.seq >= 最新版本 seq` 视为已关闭、不产计划；`draft` 待确认时取 draft 条目且不叠加 progress（条目 id 跨版本复用会串味）；关闭后又开新卡则正常显示。
+- 无计划时展开面板的进度文案显示「0/0 ·」，改为「—」。
+- 屏幕配置变更后窗口可能留在屏幕外：新增 `SystemEvents.DisplaySettingsChanged` 订阅（用像素矩形与各屏 `Screen.Bounds` 比对），窗口与所有屏无交集时回到默认位置，改分辨率/缩放或拆掉副屏后不必再靠热键找回。
+
 ## [1.5.2] - 2026-12-29
 
 ### Fixed

@@ -129,8 +129,27 @@ function ConvertTo-IslandThinkingLines($element) {
   return $list.ToArray()
 }
 
+function ConvertTo-IslandTaskItems($element) {
+  $items = @()
+  if ($null -eq $element) { return @() }
+  try {
+    if ($element.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) {
+      foreach ($item in $element.EnumerateArray()) {
+        $items += [pscustomobject]@{
+          id = (Get-IslandJsonString (Get-IslandJsonProperty $item 'id'))
+          section = (Get-IslandJsonString (Get-IslandJsonProperty $item 'section'))
+          text = (Get-IslandJsonString (Get-IslandJsonProperty $item 'text'))
+          inferred = (Get-IslandJsonBool (Get-IslandJsonProperty $item 'inferred'))
+        }
+      }
+    }
+  } catch { }
+  return $items
+}
+
 function ConvertTo-IslandTaskVersions($element) {
   # 灵动岛只渲染最后一版任务；历史版本不参与显示，构造全部版本会浪费对象分配。
+  # seq 必须保留：宿主用 closed.seq >= 最新版本 seq 判定任务已关闭（task-state.mjs currentVersion）。
   $versions = @()
   if ($null -eq $element) { return @() }
   try {
@@ -139,23 +158,28 @@ function ConvertTo-IslandTaskVersions($element) {
       $hasLast = $false
       foreach ($version in $element.EnumerateArray()) { $last = $version; $hasLast = $true }
       if ($hasLast) {
-        $items = @()
-        $itemsEl = Get-IslandJsonProperty $last 'items'
-        if ($null -ne $itemsEl -and $itemsEl.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) {
-          foreach ($item in $itemsEl.EnumerateArray()) {
-            $items += [pscustomobject]@{
-              id = (Get-IslandJsonString (Get-IslandJsonProperty $item 'id'))
-              section = (Get-IslandJsonString (Get-IslandJsonProperty $item 'section'))
-              text = (Get-IslandJsonString (Get-IslandJsonProperty $item 'text'))
-              inferred = (Get-IslandJsonBool (Get-IslandJsonProperty $item 'inferred'))
-            }
-          }
-        }
-        $versions = @([pscustomobject]@{ v = (Get-IslandJsonInt (Get-IslandJsonProperty $last 'v')); items = $items })
+        $versions = @([pscustomobject]@{
+          v = (Get-IslandJsonInt (Get-IslandJsonProperty $last 'v'))
+          seq = (Get-IslandJsonInt (Get-IslandJsonProperty $last 'seq'))
+          items = (ConvertTo-IslandTaskItems (Get-IslandJsonProperty $last 'items'))
+        })
       }
     }
   } catch { }
   return $versions
+}
+
+function ConvertTo-IslandTaskClosed($element) {
+  # 关闭记录形状 {status,title,summary,v,at,seq}；status=done/dropped 时计划不该再渲染。
+  if ($null -eq $element -or $element.ValueKind -eq [System.Text.Json.JsonValueKind]::Null) { return $null }
+  try {
+    if ($element.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { return $null }
+    return [pscustomobject]@{
+      status = (Get-IslandJsonString (Get-IslandJsonProperty $element 'status'))
+      v = (Get-IslandJsonInt (Get-IslandJsonProperty $element 'v'))
+      seq = (Get-IslandJsonInt (Get-IslandJsonProperty $element 'seq'))
+    }
+  } catch { return $null }
 }
 
 function ConvertTo-IslandJsonFlags($element) {
@@ -219,10 +243,17 @@ function Read-IslandSessionRows([string]$path) {
     $dtValEl = Get-IslandJsonProperty $dtEl 'val'
     $dt = $null
     if ($null -ne $dtValEl) {
+      $draftEl = Get-IslandJsonProperty $dtValEl 'draft'
+      $draft = $null
+      if ($null -ne $draftEl -and $draftEl.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+        $draft = [pscustomobject]@{ items = (ConvertTo-IslandTaskItems (Get-IslandJsonProperty $draftEl 'items')) }
+      }
       $dt = [pscustomobject]@{
         versions = (ConvertTo-IslandTaskVersions (Get-IslandJsonProperty $dtValEl 'versions'))
         paused = (Get-IslandJsonBool (Get-IslandJsonProperty $dtValEl 'paused'))
         progress = (ConvertTo-IslandJsonFlags (Get-IslandJsonProperty $dtValEl 'progress'))
+        closed = (ConvertTo-IslandTaskClosed (Get-IslandJsonProperty $dtValEl 'closed'))
+        draft = $draft
       }
     }
 

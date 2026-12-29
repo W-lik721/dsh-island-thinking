@@ -423,12 +423,27 @@ function Get-Snapshot {
   if ($rows.deepPtcTask) {
     $dt = $rows.deepPtcTask.val
     if ($dt) {
+      $snap.paused = [bool]$dt.paused
       $vers = @($dt.versions)
-      if ($vers.Count -gt 0) {
-        $ver = $vers[$vers.Count - 1]
-        $items = @($ver.items | Where-Object { $_ -and ($_.section -eq 'goal' -or $_.section -eq 'acceptance') })
+      $ver = $null
+      if ($vers.Count -gt 0) { $ver = $vers[$vers.Count - 1] }
+      # 对齐宿主语义（dsh-deep-ptc-mode/lib/tasks/task-state.mjs）：closed.seq >= 最新版本 seq 即任务已关闭，
+      # 客户端 inForce 为 false、不渲染计划；draft 待确认时状态是 pending，计划取 draft 且不叠加 progress。
+      $closedOut = $false
+      if ($null -ne $dt.closed) {
+        if ($null -eq $ver) { $closedOut = $true }
+        elseif ([int]$dt.closed.seq -ge [int]$ver.seq) { $closedOut = $true }
+      }
+      $items = @()
+      $fromDraft = $false
+      if (-not $closedOut) {
+        if ($null -ne $dt.draft) { $items = @($dt.draft.items); $fromDraft = $true }
+        elseif ($null -ne $ver) { $items = @($ver.items) }
+      }
+      $items = @($items | Where-Object { $_ -and ($_.section -eq 'goal' -or $_.section -eq 'acceptance') })
+      if ($items.Count -gt 0) {
         $pn = @()
-        if ($dt.progress) { $pn = @($dt.progress.PSObject.Properties.Name) }
+        if ((-not $fromDraft) -and $dt.progress) { $pn = @($dt.progress.PSObject.Properties.Name) }
         $list = @()
         $done = 0
         $current = ''
@@ -443,13 +458,10 @@ function Get-Snapshot {
         $snap.total = $items.Count
         $snap.done = $done
         $snap.current = $current
-        $snap.paused = [bool]$dt.paused
-        if ($snap.total -gt 0) {
-          $p = [int][math]::Round($done * 100 / $snap.total)
-          $snap.pct = ('' + $p + '%')
-          $snap.ratio = $p / 100.0
-          $snap.task = ('任务 ' + $done + '/' + $snap.total)
-        }
+        $p = [int][math]::Round($done * 100 / $snap.total)
+        $snap.pct = ('' + $p + '%')
+        $snap.ratio = $p / 100.0
+        $snap.task = ('任务 ' + $done + '/' + $snap.total)
       }
     }
   }
@@ -1572,7 +1584,8 @@ function Update-Island {
     $IdleTime.Text = Format-Wall ([double]$s.today.wallMs)
     $SessionTitle.Text = $(if ($s.sessionTitle) { $s.sessionTitle } else { '当前会话' })
     $CurrentStep.Text = $(if ($s.current) { '下一步 · ' + $s.current } else { $s.narr })
-    $ProgressText.Text = ('' + $s.done + '/' + $s.total + ' · ' + $s.pct)
+    # 没有进行中的计划时不显示「0/0 ·」这种空进度（已关闭/无任务卡时会走到这里）。
+    $ProgressText.Text = $(if ($s.total -gt 0) { '' + $s.done + '/' + $s.total + ' · ' + $s.pct } else { '—' })
     $BarBg.Visibility = $(if ($hasTask) { 'Visible' } else { 'Collapsed' })
     $BarFg.Width = [double](344 * [double]$s.ratio)
     if ($rebuildLists) {
@@ -1835,8 +1848,10 @@ $win.Add_Closed({ try {
   if ($null -ne $script:refreshTimer) { $script:refreshTimer.Stop() }
   try { if ($script:prefHandler) { [Microsoft.Win32.SystemEvents]::remove_UserPreferenceChanged($script:prefHandler) } } catch { }
   try { if ($script:sessionSwitchHandler) { [Microsoft.Win32.SystemEvents]::remove_SessionSwitch($script:sessionSwitchHandler) } } catch { }
+  try { if ($script:displayHandler) { [Microsoft.Win32.SystemEvents]::remove_DisplaySettingsChanged($script:displayHandler) } } catch { }
   $script:prefHandler = $null
   $script:sessionSwitchHandler = $null
+  $script:displayHandler = $null
   [CacheSignal]::Stop(); Unregister-IslandHotkey
   if ($script:winEventHook -ne [IntPtr]::Zero) { [void][W32]::UnhookWinEvent($script:winEventHook); $script:winEventHook = [IntPtr]::Zero }
   if ($script:tray) { try { $script:tray.Visible = $false; $script:tray.Dispose() } catch { }; $script:tray = $null }
@@ -1889,6 +1904,20 @@ function Clamp-IslandToScreen {
     $win.Left = [math]::Max($vl - $w + 40, [math]::Min([double]$win.Left, $vl + $vw - 40))
     $win.Top = [math]::Max($vt - $hh + 40, [math]::Min([double]$win.Top, $vt + $vh - 40))
   } catch { }
+}
+function Test-IslandOnAnyScreen {
+  # 用像素矩形和屏幕像素边界比较（窗口 Left/Top 是 DIP，不能直接比）。
+  try {
+    $h = [System.Windows.Interop.WindowInteropHelper]::new($win).Handle
+    if ($h -eq [IntPtr]::Zero) { return $true }
+    $r = New-Object 'W32+RECT'
+    [void][W32]::GetWindowRect($h, [ref]$r)
+    foreach ($s in [System.Windows.Forms.Screen]::AllScreens) {
+      $b = $s.Bounds
+      if (($r.Left -lt ($b.Right - 40)) -and ($r.Right -gt ($b.Left + 40)) -and ($r.Top -lt $b.Bottom) -and ($r.Bottom -gt $b.Top)) { return $true }
+    }
+  } catch { }
+  return $false
 }
 function Hide-IslandWindow {
   try {
@@ -2202,6 +2231,25 @@ $win.Add_Loaded({
           [Microsoft.Win32.SystemEvents]::add_SessionSwitch($script:sessionSwitchHandler)
           Write-IslandDebug 'systemevents session=on'
         } catch { Write-IslandDebug ('session hook fail: ' + $_.Exception.Message) }
+      }
+      if ($null -eq $script:displayHandler) {
+        try {
+          # 改分辨率/缩放、拔掉副屏后窗口可能落在任何屏幕之外；无交集就回默认位置，否则用户只能靠热键找回。
+          $script:displayHandler = [System.EventHandler]{
+            param($s, $e)
+            try {
+              $win.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::Background, [Action]{
+                try {
+                  if ($script:islandHidden) { return }
+                  if (-not (Test-IslandOnAnyScreen)) { Set-DefaultPosition }
+                  else { Clamp-IslandToScreen }
+                } catch { }
+              }) | Out-Null
+            } catch { }
+          }
+          [Microsoft.Win32.SystemEvents]::add_DisplaySettingsChanged($script:displayHandler)
+          Write-IslandDebug 'systemevents display=on'
+        } catch { Write-IslandDebug ('display hook fail: ' + $_.Exception.Message) }
       }
     }
   } catch { Write-IslandDebug ('toolwindow: ' + $_.Exception.Message) }
