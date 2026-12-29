@@ -108,7 +108,8 @@ using System.Windows.Threading;
 public class W32 {
  public delegate bool EnumProc(IntPtr h, IntPtr p);
  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc f, IntPtr p);
- [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll", CharSet = CharSet.Auto)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
  [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
@@ -999,7 +1000,10 @@ function Update-IslandTray([string]$color, [string]$tip) {
       if ($oldIcon) { try { $oldIcon.Dispose() } catch { } }
       if ($oldHandle -ne [IntPtr]::Zero) { try { [void][W32]::DestroyIcon($oldHandle) } catch { } }
     }
-    if ($tip) { $script:tray.Text = ('灵动岛 · ' + $tip) }
+    if ($tip) {
+      $nextTip = '灵动岛 · ' + $tip
+      if ($nextTip -ne $script:trayTip) { $script:trayTip = $nextTip; $script:tray.Text = $nextTip }
+    }
   } catch { }
 }
 
@@ -1105,6 +1109,9 @@ $script:hotkeyNextTry = [long]0
 $script:hotkeyPollDown = $false
 $script:hotkeyPollCandidate = $null
 $script:testKeyState = $null
+function Stop-IslandHotkeyPoll {
+  try { if ($script:hotkeyTimer) { $script:hotkeyTimer.Stop() } } catch { }
+}
 function Register-IslandHotkey([IntPtr]$h) {
   if ($script:hotkeyRegistered -or $h -eq [IntPtr]::Zero -or ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -lt $script:hotkeyNextTry)) { return }
   try {
@@ -1134,6 +1141,7 @@ function Register-IslandHotkey([IntPtr]$h) {
     Write-IslandDebug ('hotkey: registered ' + $script:activeHotkey)
     try { Set-IslandStatus ('热键 ' + $script:activeHotkey) } catch { }
     $script:hotkeyNextTry = 0
+    Stop-IslandHotkeyPoll
     $script:hotkeyHwnd = $h
     $script:hwndSource = [System.Windows.Interop.HwndSource]::FromHwnd($h)
     $script:hotkeyHook = [System.Windows.Interop.HwndSourceHook]{
@@ -1333,6 +1341,7 @@ function Set-ExpandVisibility([bool]$on) {
 }
 
 function Update-BackgroundVisibility([bool]$previewNow) {
+  if ($script:fullscreenHidden) { return }
   $cfg = $script:islandSettings
   if ($script:manualHidden) {
     if (-not $script:islandHidden) {
@@ -1394,6 +1403,18 @@ function Update-Island {
   }
   Update-BackgroundVisibility $previewNow
   if ($script:islandHidden) { return }
+  $fsNow = Test-IslandFullscreenForeground
+  if ($fsNow -and -not $script:manualHidden -and -not $script:pinned) {
+    if (-not $script:fullscreenHidden) {
+      $script:fullscreenHidden = $true
+      Hide-IslandWindow
+      try { [CacheSignal]::Stop() } catch { }
+      try { $timer.Stop() } catch { }
+      try { if ($script:fullscreenPollTimer) { $script:fullscreenPollTimer.Start() } } catch { }
+    }
+    return
+  }
+  if (-not $fsNow -and $script:fullscreenHidden) { Restore-IslandFromFullscreen }
   $s = Get-Snapshot
   if (-not $s) { $PrimaryText.Text = '(读不到会话)'; return }
   if ($script:tick % 8 -eq 0) {
@@ -1489,6 +1510,7 @@ function Update-Island {
   $expandVisible = ($Expand.Visibility -eq 'Visible') -or $script:pinned
   $expandNeeds = $expandVisible -and ($expandSig -ne $script:lastExpandRenderedSig)
   $rebuildLists = $expandVisible -and ($listSig -ne $script:lastListSig)
+  try { Apply-IslandTheme } catch { }
   if (-not $compactChanged -and -not $expandNeeds -and -not $rebuildLists) {
     if ($PrimaryText.Text -ne $primary) { $PrimaryText.Text = $primary }
     if ($SecondaryText.Text -ne $secondary) { $SecondaryText.Text = $secondary }
@@ -1562,7 +1584,6 @@ function Update-Island {
     else { $BtnPause.Content = '⏸ 暂停'; Set-Brush $BtnPause 'Foreground' '#FFD60A'; Set-Brush $BtnPause 'Background' '#33FFD60A' }
     $script:lastExpandRenderedSig = $expandSig
   }
-  try { Apply-IslandTheme } catch { }
 }
 
 $script:pinned = $false
@@ -1725,6 +1746,8 @@ $miTheme.Add_Click({ try {
 } catch { } })
 $miReset = Add-IslandMenuItem '复位位置'
 $miReset.Add_Click({ try { Reset-IslandPosition } catch { } })
+$miDiag = Add-IslandMenuItem '复制诊断信息'
+$miDiag.Add_Click({ try { Copy-IslandDiagnostics } catch { } })
 $miOpen = Add-IslandMenuItem '打开 Harness'
 $miOpen.Add_Click({ try { [void](Activate-DshWindow) } catch { } })
 $miExit = Add-IslandMenuItem '退出灵动岛'
@@ -1757,6 +1780,8 @@ if (-not $Smoke -and -not $UiSmoke -and -not $ClickThroughSmoke -and -not $Click
     } catch { } })
     $miTrayReset = $script:trayMenu.Items.Add('复位位置')
     $miTrayReset.Add_Click({ try { Reset-IslandPosition } catch { } })
+    $miTrayDiag = $script:trayMenu.Items.Add('复制诊断信息')
+    $miTrayDiag.Add_Click({ try { Copy-IslandDiagnostics } catch { } })
     $miTrayOpen = $script:trayMenu.Items.Add('打开 Harness')
     $miTrayOpen.Add_Click({ try { [void](Activate-DshWindow) } catch { } })
     $miTrayExit = $script:trayMenu.Items.Add('退出灵动岛')
@@ -1781,12 +1806,16 @@ $timer.Add_Tick({ try { Update-Island } catch { Write-IslandDebug ('timer update
 $script:hiddenPollTimer = New-Object System.Windows.Threading.DispatcherTimer
 $script:hiddenPollTimer.Interval = [TimeSpan]::FromMilliseconds(8000)
 $script:hiddenPollTimer.Add_Tick({ try { Update-Island } catch { } })
+$script:fullscreenPollTimer = New-Object System.Windows.Threading.DispatcherTimer
+$script:fullscreenPollTimer.Interval = [TimeSpan]::FromMilliseconds(1000)
+$script:fullscreenPollTimer.Add_Tick({ try { if (-not (Test-IslandFullscreenForeground)) { Restore-IslandFromFullscreen } } catch { } })
 $hotkeyTimer = New-Object System.Windows.Threading.DispatcherTimer
 $hotkeyTimer.Interval = [TimeSpan]::FromMilliseconds(120)
 $hotkeyTimer.Add_Tick({ try { Test-IslandHotkeyPoll } catch { Write-IslandDebug ('hotkey poll timer: ' + $_.Exception.Message) } })
 $win.Add_Closed({ try {
   $timer.Stop(); $hotkeyTimer.Stop()
   try { if ($script:hiddenPollTimer) { $script:hiddenPollTimer.Stop() } } catch { }
+  try { if ($script:fullscreenPollTimer) { $script:fullscreenPollTimer.Stop() } } catch { }
   if ($null -ne $script:refreshTimer) { $script:refreshTimer.Stop() }
   [CacheSignal]::Stop(); Unregister-IslandHotkey
   if ($script:winEventHook -ne [IntPtr]::Zero) { [void][W32]::UnhookWinEvent($script:winEventHook); $script:winEventHook = [IntPtr]::Zero }
@@ -1855,6 +1884,81 @@ function Show-IslandWindow {
     if (-not $win.IsVisible) { $win.Show() }
     Center-Soon
   } catch { Write-IslandDebug ('showPosError=' + $_.Exception.Message) }
+}
+function Get-IslandVersion {
+  try {
+    $pkg = Join-Path (Split-Path $PSScriptRoot -Parent) 'package.json'
+    if (Test-Path -LiteralPath $pkg) {
+      $j = Get-Content -LiteralPath $pkg -Raw -Encoding UTF8 | ConvertFrom-Json
+      if ($j.version) { return [string]$j.version }
+    }
+  } catch { }
+  return 'unknown'
+}
+function Copy-IslandDiagnostics {
+  try {
+    $h = [System.Windows.Interop.WindowInteropHelper]::new($win).Handle
+    $dpi = 0
+    if ($h -ne [IntPtr]::Zero) { try { $dpi = [W32]::GetDpiForWindow($h) } catch { } }
+    $screenText = ''
+    try { $screenText = (@([System.Windows.Forms.Screen]::AllScreens) | ForEach-Object { $_.DeviceName + '=' + $_.Bounds.Width + 'x' + $_.Bounds.Height + '@' + $_.Bounds.X + ',' + $_.Bounds.Y }) -join '; ' } catch { }
+    $settingsText = ''
+    try { $settingsText = (ConvertTo-Json $script:islandSettings -Compress -Depth 4) } catch { }
+    $lines = @(
+      'DSH 灵动岛诊断 ' + (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'),
+      '版本: ' + (Get-IslandVersion),
+      'PowerShell: ' + $PSVersionTable.PSVersion.ToString(),
+      'DPI: ' + $dpi + ' (scale ' + [math]::Round($dpi / 96.0, 2) + ')',
+      '窗口: ' + [math]::Round($win.Left) + ',' + [math]::Round($win.Top) + ' ' + [math]::Round($win.ActualWidth) + 'x' + [math]::Round($win.ActualHeight),
+      '显示器: ' + $screenText,
+      '设置: ' + $settingsText,
+      '主题: ' + $script:themeMode + ' / appliedLight=' + $script:appliedLight,
+      '热键: ' + $(if ($script:hotkeyRegistered) { $script:activeHotkey } else { '未注册' }),
+      '状态: hidden=' + $script:islandHidden + ' manual=' + $script:manualHidden + ' fullscreen=' + $script:fullscreenHidden + ' pinned=' + $script:pinned,
+      '刷新: tick=' + $script:tick + ' interval=' + $timer.Interval.TotalMilliseconds + 'ms',
+      '会话: id=' + $script:prevTaskSessionId + ' path=' + $script:lastPath,
+      '缓存目录: ' + $CacheDir
+    )
+    $text = ($lines -join [Environment]::NewLine)
+    $file = Join-Path $env:TEMP 'dsh-island-diagnostic.txt'
+    Set-Content -LiteralPath $file -Value $text -Encoding UTF8
+    $copied = $false
+    try { [System.Windows.Forms.Clipboard]::SetText($text); $copied = $true } catch { }
+    try { Set-IslandStatus $(if ($copied) { '诊断信息已复制' } else { '诊断已写入临时文件' }) 2200 } catch { }
+    Write-IslandDebug ('diagnostic -> ' + $file)
+  } catch { Write-IslandDebug ('diagnostic: ' + $_.Exception.Message) }
+}
+$script:fullscreenHidden = $false
+function Test-IslandFullscreenForeground {
+  try {
+    if ($Smoke -or $UiSmoke -or $ClickThroughSmoke -or $ClickThroughPollSmoke) { return $false }
+    $fg = [W32]::GetForegroundWindow()
+    if ($fg -eq [IntPtr]::Zero) { return $false }
+    $fgPid = [uint32]0
+    [void][W32]::GetWindowThreadProcessId($fg, [ref]$fgPid)
+    if ($fgPid -ne 0 -and $fgPid -eq [System.Diagnostics.Process]::GetCurrentProcess().Id) { return $false }
+    $hDsh = Get-DshHwnd
+    if ($hDsh -ne [IntPtr]::Zero -and ([W32]::GetAncestor($fg, 2) -eq $hDsh)) { return $false }
+    $cls = ''
+    try { $sb = New-Object System.Text.StringBuilder 64; [void][W32]::GetClassName($fg, $sb, 64); $cls = $sb.ToString() } catch { }
+    if ($cls -in @('Progman', 'WorkerW', 'Shell_TrayWnd', 'Shell_SecondaryTrayWnd')) { return $false }
+    $r = [W32+RECT]::new()
+    if (-not [W32]::GetWindowRect($fg, [ref]$r)) { return $false }
+    if (($r.Right - $r.Left) -le 0 -or ($r.Bottom - $r.Top) -le 0) { return $false }
+    $scr = [System.Windows.Forms.Screen]::FromHandle($fg)
+    if (-not $scr) { return $false }
+    $b = $scr.Bounds
+    $tol = 2
+    return (($r.Left -le ($b.Left + $tol)) -and ($r.Top -le ($b.Top + $tol)) -and ($r.Right -ge ($b.Right - $tol)) -and ($r.Bottom -ge ($b.Bottom - $tol)))
+  } catch { return $false }
+}
+function Restore-IslandFromFullscreen {
+  $script:fullscreenHidden = $false
+  try { if ($script:fullscreenPollTimer) { $script:fullscreenPollTimer.Stop() } } catch { }
+  if ($script:manualHidden -or $script:islandHidden) { return }
+  Show-IslandWindow
+  try { if ($env:DSH_ISLAND_NO_TIMER -ne '1') { $timer.Start() } } catch { }
+  try { Update-Island } catch { }
 }
 
 function Set-DefaultPosition {
@@ -1964,7 +2068,7 @@ $win.Add_Loaded({
   if ($env:DSH_ISLAND_NO_TIMER -ne '1') {
     try { Update-Island } catch { }
     $timer.Start()
-    $hotkeyTimer.Start()
+    if (-not $script:hotkeyRegistered) { $hotkeyTimer.Start() }
   }
 })
 $win.Add_ContentRendered({

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-27
+
 ### Added
 
 - 隐藏时停刷新：小窗隐藏（仅后台显示 / 未启用）时暂停状态刷新循环，避免无意义的后台轮询开销。
@@ -25,6 +27,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 隐藏态低频轮询：后台隐藏且前台钩子不可用时改为 8 秒一次低频检查，前台恢复立即显示。
 - 无障碍属性：为交互控件补充 Automation 名称/角色等无障碍属性，提升可访问性。
 - CI 分发工程化：新增 GitHub Actions 工作流，自动运行 Node 测试并校验 PowerShell 灵动岛脚本语法与冒烟测试。
+- 前台全屏自动隐藏：检测到前台铺满显示器的应用（视频/游戏/演示，排除 DSH、桌面与任务栏）时自动收起小窗，退出全屏 1 秒内自动恢复，不再遮挡内容。
+- 诊断信息导出：右键菜单与托盘新增「复制诊断信息」，一键把版本、DPI、窗口位置、显示器、设置与运行状态写入 `%TEMP%\dsh-island-diagnostic.txt` 并复制到剪贴板。
+
+### Fixed
+
+- 主题跟随无效：此前 `Apply-IslandTheme` 只在内容变化的分支里执行，系统切换浅/深色后要等内容变化才刷新；现每次刷新都检查（按 appliedLight 去抖），切换 2 秒内生效。
+- 热键定时器空转：控件热键注册成功后仍以 120ms 轮询，空闲每秒 8 次无意义唤醒；现注册成功后立即停止，注册失败时保留轮询作为回退。
+- 托盘提示重写：托盘 tooltip 此前每个刷新周期都重写，现仅在文案变化时写入。
 
 ## [1.4.0]
 
