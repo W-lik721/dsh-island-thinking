@@ -79,6 +79,11 @@ $script:expandAnimating = $false
 $script:expandSettleTimer = $null
 $script:themeMode = 'auto'
 $script:appliedLight = $null
+$script:themeDirty = $true
+$script:locked = $false
+$script:prefHandler = $null
+$script:sessionSwitchHandler = $null
+$script:ownPid = $PID
 $script:manualHidden = $false
 $script:restoreLeft = $null
 $script:restoreTop = $null
@@ -770,7 +775,7 @@ $xaml = @'
       <TextBlock x:Name='RightText' FontSize='12.5' FontWeight='SemiBold' Foreground='#64D2FF' VerticalAlignment='Center'/>
      </StackPanel>
     </Grid>
-     <ScrollViewer x:Name='Expand' Visibility='Collapsed' Margin='0,12,0,0' Width='344' MaxHeight='540' VerticalScrollBarVisibility='Auto' HorizontalScrollBarVisibility='Disabled'>
+     <ScrollViewer x:Name='Expand' KeyboardNavigation.TabNavigation='Cycle' Visibility='Collapsed' Margin='0,12,0,0' Width='344' MaxHeight='540' VerticalScrollBarVisibility='Auto' HorizontalScrollBarVisibility='Disabled'>
       <StackPanel>
       <Grid>
       <Grid.ColumnDefinitions>
@@ -783,7 +788,7 @@ $xaml = @'
       </StackPanel>
       <StackPanel Grid.Column='1' Orientation='Horizontal' VerticalAlignment='Center'>
        <TextBlock x:Name='HeaderRight' Text='DeepSeek Island' FontSize='10' Foreground='#636366' VerticalAlignment='Center'/>
-       <Button x:Name='BtnCollapse' AutomationProperties.Name='收起' Style='{StaticResource PillBtn}' Content='收起' Background='#1FFFFFFF' Foreground='#AEAEB2' Padding='7,2' FontSize='9.5' Margin='7,0,0,0' Visibility='Collapsed'/>
+       <Button x:Name='BtnCollapse' TabIndex='4' AutomationProperties.Name='收起' Style='{StaticResource PillBtn}' Content='收起' Background='#1FFFFFFF' Foreground='#AEAEB2' Padding='7,2' FontSize='9.5' Margin='7,0,0,0' Visibility='Collapsed'/>
       </StackPanel>
      </Grid>
       <StackPanel x:Name='SessionListWrap' Visibility='Collapsed' Margin='0,9,0,0'>
@@ -793,7 +798,7 @@ $xaml = @'
          <ColumnDefinition Width='Auto'/>
         </Grid.ColumnDefinitions>
         <TextBlock Text='会话' FontSize='10' Foreground='#636366' VerticalAlignment='Center'/>
-        <Button x:Name='BtnFollow' AutomationProperties.Name='跟随最新会话' Grid.Column='1' Style='{StaticResource PillBtn}' Content='跟随最新' Background='#1FFFFFFF' Foreground='#AEAEB2' Padding='7,2' FontSize='9.5'/>
+        <Button x:Name='BtnFollow' TabIndex='5' AutomationProperties.Name='跟随最新会话' Grid.Column='1' Style='{StaticResource PillBtn}' Content='跟随最新' Background='#1FFFFFFF' Foreground='#AEAEB2' Padding='7,2' FontSize='9.5'/>
        </Grid>
        <StackPanel x:Name='SessionList' Margin='0,4,0,0'/>
       </StackPanel>
@@ -829,7 +834,7 @@ $xaml = @'
         </StackPanel>
        </Grid>
        <StackPanel Orientation='Horizontal' Margin='0,14,0,0'>
-        <Button x:Name='BtnFocusIdle' AutomationProperties.Name='打开 Harness' Style='{StaticResource PillBtn}' Content='↗ 打开 Harness' Background='#3340A0FF' Foreground='#7FB8FF'/>
+        <Button x:Name='BtnFocusIdle' TabIndex='6' AutomationProperties.Name='打开 Harness' Style='{StaticResource PillBtn}' Content='↗ 打开 Harness' Background='#3340A0FF' Foreground='#7FB8FF'/>
       </StackPanel>
      </StackPanel>
      <StackPanel x:Name='ActivePanel' Visibility='Collapsed'>
@@ -870,9 +875,9 @@ $xaml = @'
       </Grid>
       <TextBlock x:Name='InfoText' Text='' FontSize='9' Foreground='#636366' Margin='0,7,0,0' TextTrimming='CharacterEllipsis'/>
       <StackPanel Orientation='Horizontal' Margin='0,14,0,0'>
-       <Button x:Name='BtnPause' AutomationProperties.Name='暂停或继续' Style='{StaticResource PillBtn}' Content='⏸ 暂停' Background='#33FFD60A' Foreground='#FFD60A' Margin='0,0,8,0'/>
-       <Button x:Name='BtnStop' AutomationProperties.Name='打断当前任务' Style='{StaticResource PillBtn}' Content='■ 打断' Background='#33FF6B6B' Foreground='#FF8080' Margin='0,0,8,0'/>
-        <Button x:Name='BtnFocus' AutomationProperties.Name='切到 DSH' Style='{StaticResource PillBtn}' Content='↗ 到 DSH' Background='#3340A0FF' Foreground='#7FB8FF'/>
+       <Button x:Name='BtnPause' TabIndex='1' AutomationProperties.Name='暂停或继续' Style='{StaticResource PillBtn}' Content='⏸ 暂停' Background='#33FFD60A' Foreground='#FFD60A' Margin='0,0,8,0'/>
+       <Button x:Name='BtnStop' TabIndex='2' AutomationProperties.Name='打断当前任务' Style='{StaticResource PillBtn}' Content='■ 打断' Background='#33FF6B6B' Foreground='#FF8080' Margin='0,0,8,0'/>
+        <Button x:Name='BtnFocus' TabIndex='3' AutomationProperties.Name='切到 DSH' Style='{StaticResource PillBtn}' Content='↗ 到 DSH' Background='#3340A0FF' Foreground='#7FB8FF'/>
        </StackPanel>
       </StackPanel>
      </StackPanel>
@@ -964,7 +969,10 @@ $script:appliedTransparent = $null
 function Apply-IslandSkin([bool]$transparent) {
   if ($null -ne $script:appliedTransparent -and $script:appliedTransparent -eq $transparent) { return }
   $script:appliedTransparent = $transparent
-  if ($transparent) { Set-Brush $Root 'Background' '#B32A2A33' } else { Set-Brush $Root 'Background' '#FF0B0B0F' }
+  # 皮肤只负责根底色，必须跟当前主题一致，否则浅色下切换透明会把根刷回深色。
+  if ($script:appliedLight) {
+    if ($transparent) { Set-Brush $Root 'Background' '#F2F2F2E0' } else { Set-Brush $Root 'Background' '#FFF2F2F7' }
+  } elseif ($transparent) { Set-Brush $Root 'Background' '#B32A2A33' } else { Set-Brush $Root 'Background' '#FF0B0B0F' }
 }
 Apply-IslandSkin ([bool]$script:islandSettings.transparent)
 
@@ -1220,7 +1228,7 @@ function Add-RecentLineRow($panel, $line) {
   $tb = New-Object System.Windows.Controls.TextBlock
   $tb.Text = [string]$line.text
   $tb.FontSize = 10.8
-  $tb.Foreground = (Get-Brush '#AEAEB2')
+  $tb.Foreground = (Get-Brush (Get-IslandTextColor 'muted'))
   $tb.TextTrimming = 'CharacterEllipsis'
   $tb.MaxWidth = 300
   [void]$sp.Children.Add($tb)
@@ -1241,14 +1249,14 @@ function Add-PlanRow($panel, $item, $currentText) {
   $t.MaxWidth = 306
   if ($item.done) {
     $g.Text = '✓'; $g.Foreground = (Get-Brush '#30D158')
-    $t.Foreground = (Get-Brush '#7C7C82')
+    $t.Foreground = (Get-Brush (Get-IslandTextColor 'faint'))
   } elseif ($item.text -eq $currentText) {
     $g.Text = '●'; $g.Foreground = (Get-Brush '#0A84FF')
-    $t.Foreground = (Get-Brush '#F5F5F7')
+    $t.Foreground = (Get-Brush (Get-IslandTextColor 'primary'))
     $t.FontWeight = 'SemiBold'
   } else {
     $g.Text = '○'; $g.Foreground = (Get-Brush '#5A5A60')
-    $t.Foreground = (Get-Brush '#AEAEB2')
+    $t.Foreground = (Get-Brush (Get-IslandTextColor 'muted'))
   }
   [void]$sp.Children.Add($g); [void]$sp.Children.Add($t)
   [void]$panel.Children.Add($sp)
@@ -1262,7 +1270,8 @@ function Add-SessionRow($panel, $sess) {
   $btn.HorizontalAlignment = 'Stretch'
   $btn.HorizontalContentAlignment = 'Stretch'
   $btn.VerticalContentAlignment = 'Center'
-  $btn.Background = (Get-Brush $(if ($sess.selected) { '#3340A0FF' } elseif ($sess.active) { '#18FFFFFF' } else { '#0DFFFFFF' }))
+  $lightMode = [bool]$script:appliedLight
+  $btn.Background = (Get-Brush $(if ($sess.selected) { '#3340A0FF' } elseif ($lightMode) { if ($sess.active) { '#18000000' } else { '#0A000000' } } elseif ($sess.active) { '#18FFFFFF' } else { '#0DFFFFFF' }))
   $btn.Tag = [string]$sess.id
   $btn.ToolTip = '点击固定此会话'
   $g = New-Object System.Windows.Controls.Grid
@@ -1274,13 +1283,13 @@ function Add-SessionRow($panel, $sess) {
   }
   $dot = New-Object System.Windows.Shapes.Ellipse
   $dot.Width = 6; $dot.Height = 6
-  $dot.Fill = (Get-Brush $(if ($sess.paused) { '#FFD60A' } elseif ($sess.active) { '#30D158' } else { '#636366' }))
+  $dot.Fill = (Get-Brush $(if ($sess.paused) { '#FFD60A' } elseif ($sess.active) { '#30D158' } elseif ($lightMode) { '#AEAEB2' } else { '#636366' }))
   $dot.Margin = '0,0,7,0'; $dot.VerticalAlignment = 'Center'
   [void]$g.Children.Add($dot)
   $t = New-Object System.Windows.Controls.TextBlock
   $t.Text = [string]$sess.title
   $t.FontSize = 10.8
-  $t.Foreground = (Get-Brush $(if ($sess.selected) { '#F5F5F7' } else { '#D1D1D6' }))
+  $t.Foreground = (Get-Brush $(if ($sess.selected) { '#F5F5F7' } elseif ($lightMode) { '#1C1C1E' } else { '#D1D1D6' }))
   $t.TextTrimming = 'CharacterEllipsis'
   $t.VerticalAlignment = 'Center'
   [System.Windows.Controls.Grid]::SetColumn($t, 1)
@@ -1288,7 +1297,7 @@ function Add-SessionRow($panel, $sess) {
   $st = New-Object System.Windows.Controls.TextBlock
   $st.Text = $(if ($sess.selected) { '已固定' } elseif ($sess.paused) { '已暂停' } elseif ($sess.active) { '运行中' } else { '空闲' })
   $st.FontSize = 9.2
-  $st.Foreground = (Get-Brush $(if ($sess.selected) { '#7FB8FF' } elseif ($sess.active) { '#30D158' } else { '#636366' }))
+  $st.Foreground = (Get-Brush $(if ($sess.selected) { '#7FB8FF' } elseif ($sess.active) { '#30D158' } elseif ($lightMode) { '#8E8E93' } else { '#636366' }))
   $st.Margin = '7,0,0,0'; $st.VerticalAlignment = 'Center'
   [System.Windows.Controls.Grid]::SetColumn($st, 2)
   [void]$g.Children.Add($st)
@@ -1383,6 +1392,9 @@ function Set-IslandManualHidden([bool]$on) {
 }
 
 function Update-Island {
+  if ($script:locked) { return }
+  # 主题必须在算状态色之前刷新：否则切换那一帧会先用旧配色画一遍（浅→深时状态色仍是浅色映射值）。
+  if ($script:themeDirty) { $script:themeDirty = $false; try { Apply-IslandTheme } catch { } }
   $cfg = Read-IslandSettings
   Apply-IslandSkin ([bool]$cfg.transparent)
   [void](Apply-IslandClickThrough ([bool]$cfg.clickThrough))
@@ -1492,7 +1504,11 @@ function Update-Island {
       try { $AccentDot.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null); $AccentDot.Opacity = 0.92 } catch { }
     }
   }
-  Update-IslandTray $uiColor $header
+  # 托盘图标始终用原始亮色（任务栏多为深色底）；岛内文字与圆点用按主题映射后的颜色。
+  $uiColorRaw = $uiColor
+  $uiColor = Get-IslandStateColor $uiColor
+  if ($contextColor) { $contextColor = Get-IslandStateColor $contextColor }
+  Update-IslandTray $uiColorRaw $header
   $itemsSig = ''
   foreach ($it in @($s.items)) { $itemsSig += ($it.id + ':' + [int]$it.done + ';') }
   $linesSig = ''
@@ -1510,7 +1526,6 @@ function Update-Island {
   $expandVisible = ($Expand.Visibility -eq 'Visible') -or $script:pinned
   $expandNeeds = $expandVisible -and ($expandSig -ne $script:lastExpandRenderedSig)
   $rebuildLists = $expandVisible -and ($listSig -ne $script:lastListSig)
-  try { Apply-IslandTheme } catch { }
   if (-not $compactChanged -and -not $expandNeeds -and -not $rebuildLists) {
     if ($PrimaryText.Text -ne $primary) { $PrimaryText.Text = $primary }
     if ($SecondaryText.Text -ne $secondary) { $SecondaryText.Text = $secondary }
@@ -1522,15 +1537,15 @@ function Update-Island {
     $SecondaryText.Text = $secondary
     $RightText.Text = $right
     $HeaderTitle.Text = $header
-    Set-Brush $PrimaryText 'Foreground' '#F5F5F7'
-    Set-Brush $SecondaryText 'Foreground' '#8E8E93'
+    Set-Brush $PrimaryText 'Foreground' (Get-IslandTextColor 'primary')
+    Set-Brush $SecondaryText 'Foreground' (Get-IslandTextColor 'secondary')
     Set-Brush $RightText 'Foreground' $uiColor
     Set-Brush $HeaderDot 'Fill' $uiColor
     Set-Brush $HeaderTitle 'Foreground' $uiColor
     $ringColor = $(if ($contextColor) { $contextColor } else { $uiColor })
     Set-Brush $AccentDot 'Fill' $ringColor
     Set-Brush $RingFg 'Stroke' $ringColor
-    Set-Brush $Whale 'Fill' $(if ($paused) { '#B8B8BD' } else { '#F5F5F7' })
+    Set-Brush $Whale 'Fill' $(if ($paused) { (Get-IslandTextColor 'secondary') } else { (Get-IslandTextColor 'primary') })
     if ($badge) { $SessionBadgeText.Text = $badge; $SessionBadge.ToolTip = ('共 ' + $s.activeCount + ' 个活跃会话'); $SessionBadge.Visibility = 'Visible' }
     else { $SessionBadge.Visibility = 'Collapsed' }
     $RingTrack.Visibility = $(if ($hasTask) { 'Visible' } else { 'Collapsed' })
@@ -1544,7 +1559,7 @@ function Update-Island {
   }
   if ($expandNeeds -or $rebuildLists) {
     $HeaderRight.Text = $(if ($script:flashText -and $nowMs -lt $script:flashUntil) { $script:flashText } elseif ($s.idle) { 'DeepSeek Island' } else { $s.task })
-    $HeaderRight.Foreground = (Get-Brush '#636366')
+    $HeaderRight.Foreground = (Get-Brush (Get-IslandTextColor 'faint'))
     $SessionListWrap.Visibility = $(if (@($s.sessionList).Count -gt 1 -or $s.sessionPinned) { 'Visible' } else { 'Collapsed' })
     $BtnFollow.Visibility = $(if ($s.sessionPinned) { 'Visible' } else { 'Collapsed' })
     $IdlePanel.Visibility = $(if ($s.idle -and -not $paused) { 'Visible' } else { 'Collapsed' })
@@ -1572,7 +1587,7 @@ function Update-Island {
     $ContextText.Text = ('' + $s.contextPct + '%')
     $ContextLabel.Text = $(if ($s.contextText) { '上下文 ' + $s.contextText } else { '上下文' })
     if ($contextColor) { Set-Brush $ContextText 'Foreground' $contextColor; Set-Brush $ContextLabel 'Foreground' $contextColor }
-    else { Set-Brush $ContextText 'Foreground' '#F5F5F7'; Set-Brush $ContextLabel 'Foreground' '#636366' }
+    else { Set-Brush $ContextText 'Foreground' (Get-IslandTextColor 'primary'); Set-Brush $ContextLabel 'Foreground' (Get-IslandTextColor 'faint') }
     $StepText.Text = [string]$s.stepNow
     $ModelText.Text = $(if ($s.modelShort) { $s.modelShort } else { '--' })
     $rate = ''
@@ -1580,8 +1595,8 @@ function Update-Island {
     $InfoText.Text = ('本轮 ' + $(if ($elapsed) { $elapsed } else { '0:00' }) + ' · ' + $(if ($rate) { $rate } else { '—' }) + ' · 剩余 ' + (100 - [int]$s.contextPct) + '%')
     $BtnPause.Visibility = $(if (-not $s.idle -or $paused) { 'Visible' } else { 'Collapsed' })
     $BtnStop.Visibility = $(if (-not $s.idle -or $paused) { 'Visible' } else { 'Collapsed' })
-    if ($paused) { $BtnPause.Content = '▶ 继续'; Set-Brush $BtnPause 'Foreground' '#30D158'; Set-Brush $BtnPause 'Background' '#3330D158' }
-    else { $BtnPause.Content = '⏸ 暂停'; Set-Brush $BtnPause 'Foreground' '#FFD60A'; Set-Brush $BtnPause 'Background' '#33FFD60A' }
+    if ($paused) { $BtnPause.Content = '▶ 继续'; $ac = Get-IslandActionColors 'resume'; Set-Brush $BtnPause 'Foreground' $ac[0]; Set-Brush $BtnPause 'Background' $ac[1] }
+    else { $BtnPause.Content = '⏸ 暂停'; $ac = Get-IslandActionColors 'pause'; Set-Brush $BtnPause 'Foreground' $ac[0]; Set-Brush $BtnPause 'Background' $ac[1] }
     $script:lastExpandRenderedSig = $expandSig
   }
 }
@@ -1608,6 +1623,7 @@ function Reset-IslandRender {
   $script:prevTaskSessionId = ''
   $script:completionUntil = [long]0
   $script:appliedLight = $null
+  $script:themeDirty = $true
 }
 function Schedule-IslandRefresh([int]$ms) {
   try {
@@ -1817,6 +1833,10 @@ $win.Add_Closed({ try {
   try { if ($script:hiddenPollTimer) { $script:hiddenPollTimer.Stop() } } catch { }
   try { if ($script:fullscreenPollTimer) { $script:fullscreenPollTimer.Stop() } } catch { }
   if ($null -ne $script:refreshTimer) { $script:refreshTimer.Stop() }
+  try { if ($script:prefHandler) { [Microsoft.Win32.SystemEvents]::remove_UserPreferenceChanged($script:prefHandler) } } catch { }
+  try { if ($script:sessionSwitchHandler) { [Microsoft.Win32.SystemEvents]::remove_SessionSwitch($script:sessionSwitchHandler) } } catch { }
+  $script:prefHandler = $null
+  $script:sessionSwitchHandler = $null
   [CacheSignal]::Stop(); Unregister-IslandHotkey
   if ($script:winEventHook -ne [IntPtr]::Zero) { [void][W32]::UnhookWinEvent($script:winEventHook); $script:winEventHook = [IntPtr]::Zero }
   if ($script:tray) { try { $script:tray.Visible = $false; $script:tray.Dispose() } catch { }; $script:tray = $null }
@@ -1930,13 +1950,14 @@ function Copy-IslandDiagnostics {
 }
 $script:fullscreenHidden = $false
 function Test-IslandFullscreenForeground {
+  # 保留 2s 轮询作为兜底：F11/网页全屏不改变前台窗口，纯事件化会漏判；事件（前台切换）只做即时响应。
   try {
     if ($Smoke -or $UiSmoke -or $ClickThroughSmoke -or $ClickThroughPollSmoke) { return $false }
     $fg = [W32]::GetForegroundWindow()
     if ($fg -eq [IntPtr]::Zero) { return $false }
     $fgPid = [uint32]0
     [void][W32]::GetWindowThreadProcessId($fg, [ref]$fgPid)
-    if ($fgPid -ne 0 -and $fgPid -eq [System.Diagnostics.Process]::GetCurrentProcess().Id) { return $false }
+    if ($fgPid -ne 0 -and $fgPid -eq $script:ownPid) { return $false }
     $hDsh = Get-DshHwnd
     if ($hDsh -ne [IntPtr]::Zero -and ([W32]::GetAncestor($fg, 2) -eq $hDsh)) { return $false }
     $cls = ''
@@ -1991,6 +2012,60 @@ function Reset-IslandPosition {
   Center-Soon
 }
 
+function Get-IslandTextColor([string]$role) {
+  if ($script:appliedLight) {
+    switch ($role) {
+      'secondary' { return '#6C6C70' }
+      'faint' { return '#8E8E93' }
+      'muted' { return '#48484A' }
+      'accent' { return '#007AFF' }
+      default { return '#1C1C1E' }
+    }
+  }
+  switch ($role) {
+    'secondary' { return '#8E8E93' }
+    'faint' { return '#636366' }
+    'muted' { return '#AEAEB2' }
+    'accent' { return '#7FB8FF' }
+    default { return '#F5F5F7' }
+  }
+}
+function Get-IslandStateColor([string]$hex) {
+  # 状态色在深色下是浅亮色（青/绿/黄），浅色底上对比度只有 1.5:1 左右，必须换成同色相深色版。
+  if (-not $script:appliedLight -or -not $hex) { return $hex }
+  switch ($hex.ToUpperInvariant()) {
+    '#64D2FF' { return '#0A7EA4' }
+    '#30D158' { return '#1B7F3A' }
+    '#FFD60A' { return '#8A6A00' }
+    '#FF9F0A' { return '#A65C00' }
+    '#5E5CE6' { return '#4B49C8' }
+    '#0A84FF' { return '#0069D9' }
+    '#7FB8FF' { return '#0A63C9' }
+    '#FF6B6B' { return '#C42B2B' }
+    '#FF453A' { return '#C4271F' }
+    '#BF5AF2' { return '#8A2BC0' }
+    default { return $hex }
+  }
+}
+function Get-IslandActionColors([string]$kind) {
+  # [前景, 底色]；浅色下改成深字浅底，保证按钮文字可读。
+  if ($script:appliedLight) {
+    switch ($kind) {
+      'pause' { return @('#8A6A00', '#26FFC400') }
+      'resume' { return @('#1B7F3A', '#2630D158') }
+      'stop' { return @('#C4271F', '#1FFF3B30') }
+      'focus' { return @('#0071E3', '#1F007AFF') }
+      default { return @('#3C3C43', '#14000000') }
+    }
+  }
+  switch ($kind) {
+    'pause' { return @('#FFD60A', '#33FFD60A') }
+    'resume' { return @('#30D158', '#3330D158') }
+    'stop' { return @('#FF8080', '#33FF6B6B') }
+    'focus' { return @('#7FB8FF', '#3340A0FF') }
+    default { return @('#AEAEB2', '#1FFFFFFF') }
+  }
+}
 function Get-SystemLightTheme {
   try { return (([int](Get-ItemPropertyValue -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name AppsUseLightTheme -ErrorAction Stop)) -ne 0) } catch { return $false }
 }
@@ -1999,15 +2074,40 @@ function Apply-IslandTheme {
     $light = ($script:themeMode -eq 'light') -or ($script:themeMode -eq 'auto' -and (Get-SystemLightTheme))
     if ($light -eq $script:appliedLight) { return }
     $script:appliedLight = $light
+    # 根底色统一交给皮肤（皮肤已按主题取色），深浅两套都要复位，避免浅色留深、深色留浅。
+    $script:appliedTransparent = $null
+    Apply-IslandSkin ([bool]$script:islandSettings.transparent)
     if ($light) {
-      Set-Brush $Root 'Background' '#F2F2F2F7'
       Set-Brush $Root 'BorderBrush' '#26000000'
-      foreach ($el in @($PrimaryText, $IdleClock, $IdleTurns, $IdleTools, $IdleTokens, $IdleTime, $SessionTitle, $ContextText, $StepText, $ModelText, $HeaderTitle)) { Set-Brush $el 'Foreground' '#1C1C1E' }
-      foreach ($el in @($SecondaryText, $IdleDate, $ContextLabel)) { Set-Brush $el 'Foreground' '#6C6C70' }
+      Set-Brush $BarBg 'Background' '#1A000000'
+      Set-Brush $RingTrack 'Stroke' '#24000000'
+      if ($SessionBadge) { Set-Brush $SessionBadge 'Background' '#14000000' }
     } else {
-      $script:appliedTransparent = $null
-      Apply-IslandSkin ([bool]$script:islandSettings.transparent)
+      Set-Brush $Root 'BorderBrush' '#3AFFFFFF'
+      Set-Brush $BarBg 'Background' '#26FFFFFF'
+      Set-Brush $RingTrack 'Stroke' '#2AFFFFFF'
+      if ($SessionBadge) { Set-Brush $SessionBadge 'Background' '#1FFFFFFF' }
     }
+    foreach ($el in @($PrimaryText, $IdleClock, $IdleTurns, $IdleTools, $IdleTokens, $IdleTime, $SessionTitle, $ContextText, $StepText, $ModelText)) { Set-Brush $el 'Foreground' (Get-IslandTextColor 'primary') }
+    foreach ($el in @($SecondaryText, $IdleDate)) { Set-Brush $el 'Foreground' (Get-IslandTextColor 'secondary') }
+    foreach ($el in @($ContextLabel, $HeaderRight, $InfoText)) { Set-Brush $el 'Foreground' (Get-IslandTextColor 'faint') }
+    foreach ($el in @($CurrentStep, $SessionBadgeText)) { Set-Brush $el 'Foreground' (Get-IslandTextColor 'muted') }
+    Set-Brush $ProgressText 'Foreground' (Get-IslandTextColor 'accent')
+    # 动作按钮：深色下是浅亮字，浅色下必须换深字浅底，否则黄/红/蓝字压在浅灰上基本看不见。
+    $c = Get-IslandActionColors 'stop'
+    Set-Brush $BtnStop 'Foreground' $c[0]; Set-Brush $BtnStop 'Background' $c[1]
+    $c = Get-IslandActionColors 'focus'
+    Set-Brush $BtnFocus 'Foreground' $c[0]; Set-Brush $BtnFocus 'Background' $c[1]
+    Set-Brush $BtnFocusIdle 'Foreground' $c[0]; Set-Brush $BtnFocusIdle 'Background' $c[1]
+    $c = Get-IslandActionColors 'pill'
+    Set-Brush $BtnCollapse 'Foreground' $c[0]; Set-Brush $BtnCollapse 'Background' $c[1]
+    Set-Brush $BtnFollow 'Foreground' $c[0]; Set-Brush $BtnFollow 'Background' $c[1]
+    $c = Get-IslandActionColors $(if ([string]$BtnPause.Content -like '*继续*') { 'resume' } else { 'pause' })
+    Set-Brush $BtnPause 'Foreground' $c[0]; Set-Brush $BtnPause 'Background' $c[1]
+    # 主题切换后强制下一 tick 重绘全部分组（含展开态列表行）。
+    $script:lastCompactSig = ''
+    $script:lastExpandRenderedSig = ''
+    $script:lastListSig = ''
   } catch { }
 }
 $win.Add_SizeChanged({
@@ -2055,6 +2155,51 @@ $win.Add_Loaded({
           $script:winEventHook = [W32]::SetWinEventHook(3, 3, [IntPtr]::Zero, $script:winEventProc, 0, 0, ([W32]::WINEVENT_OUTOFCONTEXT -bor [W32]::WINEVENT_SKIPOWNPROCESS))
           Write-IslandDebug ('winevent hook=' + $script:winEventHook)
         } catch { Write-IslandDebug ('winevent hook fail: ' + $_.Exception.Message) }
+      }
+      if ($null -eq $script:prefHandler) {
+        try {
+          $script:prefHandler = [Microsoft.Win32.UserPreferenceChangedEventHandler]{
+            param($s, $e)
+            $script:themeDirty = $true
+            try { $win.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::Background, [Action]{ try { Update-Island } catch { } }) | Out-Null } catch { }
+          }
+          [Microsoft.Win32.SystemEvents]::add_UserPreferenceChanged($script:prefHandler)
+          Write-IslandDebug 'systemevents userpref=on'
+        } catch { Write-IslandDebug ('userpref hook fail: ' + $_.Exception.Message) }
+      }
+      if ($null -eq $script:sessionSwitchHandler) {
+        try {
+          $script:sessionSwitchHandler = [Microsoft.Win32.SessionSwitchEventHandler]{
+            param($s, $e)
+            # 事件处理器返回后局部作用域就没了，投递到 UI 线程的委托读不到局部变量，必须先落到脚本作用域。
+            $script:pendingSessionReason = [string]$e.Reason
+            try {
+              $win.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::Background, [Action]{
+                $reason = [string]$script:pendingSessionReason
+                try {
+                  if ($reason -eq 'SessionLock' -or $reason -eq 'ConsoleDisconnect' -or $reason -eq 'RemoteDisconnect') {
+                    $script:locked = $true
+                    try { $timer.Stop() } catch { }
+                    try { $hotkeyTimer.Stop() } catch { }
+                    try { if ($script:hiddenPollTimer) { $script:hiddenPollTimer.Stop() } } catch { }
+                    try { if ($script:fullscreenPollTimer) { $script:fullscreenPollTimer.Stop() } } catch { }
+                    try { [CacheSignal]::Stop() } catch { }
+                    Write-IslandDebug 'session: locked, timers stopped'
+                  } elseif ($reason -eq 'SessionUnlock' -or $reason -eq 'ConsoleConnect' -or $reason -eq 'RemoteConnect') {
+                    $script:locked = $false
+                    try { Update-Island } catch { }
+                    if ($script:islandHidden) { try { if ($script:hiddenPollTimer) { $script:hiddenPollTimer.Start() } } catch { } }
+                    else { try { $timer.Start() } catch { } }
+                    if (-not $script:hotkeyRegistered) { try { $hotkeyTimer.Start() } catch { } }
+                    Write-IslandDebug 'session: unlocked, timers resumed'
+                  }
+                } catch { }
+              }) | Out-Null
+            } catch { }
+          }
+          [Microsoft.Win32.SystemEvents]::add_SessionSwitch($script:sessionSwitchHandler)
+          Write-IslandDebug 'systemevents session=on'
+        } catch { Write-IslandDebug ('session hook fail: ' + $_.Exception.Message) }
       }
     }
   } catch { Write-IslandDebug ('toolwindow: ' + $_.Exception.Message) }

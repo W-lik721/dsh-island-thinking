@@ -10,6 +10,8 @@ $script:IslandSessions = @()
 $script:IslandSessionScanAt = [DateTime]::MinValue
 $script:IslandSelectionMode = 'auto'
 $script:IslandPinnedSessionId = $null
+$script:IslandViewCacheKey = ''
+$script:IslandViewCache = $null
 if (-not $script:IslandSelectionFile) { $script:IslandSelectionFile = Join-Path $StateDir 'sessions.json' }
 if (-not $script:IslandWorkspaceFile) {
   $home = if ($script:DshHome) { $script:DshHome } elseif ($env:DSH_HOME) { $env:DSH_HOME } else { 'D:/dsh-data' }
@@ -533,7 +535,11 @@ function Select-IslandSession {
 }
 
 function Get-IslandSessionView([string]$SelectedId) {
+  # 同一扫描窗口内视图不变，按 scanAt+选择态 缓存，省掉每 tick 的两次排序。
   $list = @(Get-IslandSessionRegistry)
+  # 先取注册表再算键：取注册表会刷新 IslandSessionScanAt，键若先算，刷新后首次调用必然漏缓存。
+  $cacheKey = ([string]$script:IslandSessionScanAt.Ticks) + '|' + [string]$script:IslandSelectionMode + '|' + [string]$script:IslandPinnedSessionId + '|' + [string]$SelectedId
+  if ($script:IslandViewCache -and $script:IslandViewCacheKey -eq $cacheKey) { return $script:IslandViewCache }
   $activeCount = @($list | Where-Object { $_.Active }).Count
   $ordered = @($list | Sort-Object @{ Expression = 'Active'; Descending = $true }, @{ Expression = 'SortAt'; Descending = $true })
   $top = @($ordered | Select-Object -First 6)
@@ -547,7 +553,10 @@ function Get-IslandSessionView([string]$SelectedId) {
       selected = ($_.Id -eq $SelectedId)
     }
   })
-  return [pscustomobject]@{ Count = $list.Count; ActiveCount = $activeCount; Items = $items }
+  $view = [pscustomobject]@{ Count = $list.Count; ActiveCount = $activeCount; Items = $items }
+  $script:IslandViewCacheKey = $cacheKey
+  $script:IslandViewCache = $view
+  return $view
 }
 
 Read-IslandSelectionState | Out-Null
