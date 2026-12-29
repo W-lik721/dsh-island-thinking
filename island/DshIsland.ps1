@@ -1283,7 +1283,7 @@ function Add-SessionRow($panel, $sess) {
   }
   $dot = New-Object System.Windows.Shapes.Ellipse
   $dot.Width = 6; $dot.Height = 6
-  $dot.Fill = (Get-Brush $(if ($sess.paused) { '#FFD60A' } elseif ($sess.active) { '#30D158' } elseif ($lightMode) { '#AEAEB2' } else { '#636366' }))
+  $dot.Fill = (Get-Brush (Get-IslandStateColor $(if ($sess.paused) { '#FFD60A' } elseif ($sess.active) { '#30D158' } elseif ($lightMode) { '#AEAEB2' } else { '#636366' })))
   $dot.Margin = '0,0,7,0'; $dot.VerticalAlignment = 'Center'
   [void]$g.Children.Add($dot)
   $t = New-Object System.Windows.Controls.TextBlock
@@ -1297,7 +1297,7 @@ function Add-SessionRow($panel, $sess) {
   $st = New-Object System.Windows.Controls.TextBlock
   $st.Text = $(if ($sess.selected) { '已固定' } elseif ($sess.paused) { '已暂停' } elseif ($sess.active) { '运行中' } else { '空闲' })
   $st.FontSize = 9.2
-  $st.Foreground = (Get-Brush $(if ($sess.selected) { '#7FB8FF' } elseif ($sess.active) { '#30D158' } elseif ($lightMode) { '#8E8E93' } else { '#636366' }))
+  $st.Foreground = (Get-Brush (Get-IslandStateColor $(if ($sess.selected) { '#7FB8FF' } elseif ($sess.active) { '#30D158' } elseif ($lightMode) { '#8E8E93' } else { '#636366' })))
   $st.Margin = '7,0,0,0'; $st.VerticalAlignment = 'Center'
   [System.Windows.Controls.Grid]::SetColumn($st, 2)
   [void]$g.Children.Add($st)
@@ -2080,11 +2080,13 @@ function Apply-IslandTheme {
     if ($light) {
       Set-Brush $Root 'BorderBrush' '#26000000'
       Set-Brush $BarBg 'Background' '#1A000000'
+      Set-Brush $BarFg 'Background' (Get-IslandStateColor '#0A84FF')
       Set-Brush $RingTrack 'Stroke' '#24000000'
       if ($SessionBadge) { Set-Brush $SessionBadge 'Background' '#14000000' }
     } else {
       Set-Brush $Root 'BorderBrush' '#3AFFFFFF'
       Set-Brush $BarBg 'Background' '#26FFFFFF'
+      Set-Brush $BarFg 'Background' '#0A84FF'
       Set-Brush $RingTrack 'Stroke' '#2AFFFFFF'
       if ($SessionBadge) { Set-Brush $SessionBadge 'Background' '#1FFFFFFF' }
     }
