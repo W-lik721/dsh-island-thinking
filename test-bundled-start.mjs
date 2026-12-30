@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { pickPort } from './port-pick.mjs';
 const source = path.dirname(fileURLToPath(import.meta.url));
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-island-bundled-'));
 const pkg = path.join(root, 'dsh-island-thinking');
@@ -15,7 +16,7 @@ fs.copyFileSync(path.join(source, 'thinking', 'thoughts.json'), path.join(pkg, '
 fs.copyFileSync(path.join(source, 'island', 'deepseek.svg'), path.join(pkg, 'island', 'deepseek.svg'));
 fs.writeFileSync(path.join(pkg, 'island', 'DshIsland.ps1'), 'param([switch]$Smoke,[switch]$UiSmoke)\nStart-Sleep -Seconds 600\n', 'utf8');
 const appdata = path.join(root, 'appdata'); fs.mkdirSync(appdata, { recursive: true });
-const port = 49000 + Math.floor(Math.random() * 800);
+const port = await pickPort();
 const pwsh = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe';
 process.env.APPDATA = appdata;
 process.env.DSH_ISLAND_TEST_MODE = '1';

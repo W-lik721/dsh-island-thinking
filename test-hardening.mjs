@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { pickPort } from './port-pick.mjs';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-island-hardening-'));
 const appdata = path.join(root, 'appdata');
@@ -9,7 +10,7 @@ fs.mkdirSync(path.join(appdata, 'DshIsland'), { recursive: true });
 fs.writeFileSync(path.join(appdata, 'DshIsland', 'settings.json'), JSON.stringify({ enabled: false, backgroundOnly: true }), 'utf8');
 const script = path.join(root, 'DshIsland.ps1');
 fs.writeFileSync(script, 'param([switch]$Smoke,[switch]$UiSmoke)\nStart-Sleep -Seconds 600\n', 'utf8');
-const port = 51000 + Math.floor(Math.random() * 400);
+const port = await pickPort();
 process.env.APPDATA = appdata;
 process.env.DSH_ISLAND_SCRIPT = script;
 process.env.DSH_ISLAND_TEST_MODE = '1';

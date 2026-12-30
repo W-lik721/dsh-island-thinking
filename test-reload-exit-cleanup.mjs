@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL, fileURLToPath } from 'node:url';
+import { pickPort } from './port-pick.mjs';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-island-reload-'));
 const appdata = path.join(root, 'appdata');
@@ -25,7 +26,7 @@ const childSource = [
 fs.writeFileSync(childFile, childSource, 'utf8');
 const node = process.execPath;
 const pwsh = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe';
-const port = 53000 + Math.floor(Math.random() * 400);
+const port = await pickPort();
 process.env.APPDATA = appdata;
 process.env.DSH_ISLAND_SCRIPT = script;
 process.env.DSH_ISLAND_TEST_MODE = '1';

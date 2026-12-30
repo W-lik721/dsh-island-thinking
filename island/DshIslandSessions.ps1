@@ -477,7 +477,9 @@ function Read-IslandWorkspaceScope {
 
 function Get-IslandSessionRegistry([switch]$Force) {
   $now = Get-Date
-  if (-not $Force -and $script:IslandSessions.Count -gt 0 -and (($now - $script:IslandSessionScanAt).TotalSeconds -lt $script:IslandSessionScanSeconds)) { return @($script:IslandSessions) }
+  # 节流只看时间，不看上一个结果是否为空：列表被工作区筛选成空（例如切到别的工作区）时
+  # 带上 `.Count -gt 0` 会让每个 tick 都重扫目录 + 对最多 120 个投影取 FileInfo。
+  if (-not $Force -and (($now - $script:IslandSessionScanAt).TotalSeconds -lt $script:IslandSessionScanSeconds)) { return @($script:IslandSessions) }
   $list = New-Object System.Collections.ArrayList
   try {
     $infos = New-Object System.Collections.ArrayList

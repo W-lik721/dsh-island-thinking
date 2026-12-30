@@ -2,13 +2,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { pickPort } from './port-pick.mjs';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-island-reentrant-'));
 const appdata = path.join(root, 'appdata');
 fs.mkdirSync(appdata, { recursive: true });
 const script = path.join(root, 'DshIsland.ps1');
 fs.writeFileSync(script, 'param([switch]$Smoke,[switch]$UiSmoke)\nStart-Sleep -Seconds 600\n', 'utf8');
-const port = 50000 + Math.floor(Math.random() * 500);
+const port = await pickPort();
 const pwsh = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe';
 process.env.APPDATA = appdata;
 process.env.DSH_ISLAND_SCRIPT = script;

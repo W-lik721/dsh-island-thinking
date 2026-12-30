@@ -11,7 +11,17 @@ $script:DshHome = $DshHome
 $CacheDir = if ($env:DSH_ISLAND_CACHE) { $env:DSH_ISLAND_CACHE } else { Join-Path $DshHome 'storages/session_projcache/sessions' }
 $WorkspaceFile = if ($env:DSH_ISLAND_WORKSPACE_FILE) { $env:DSH_ISLAND_WORKSPACE_FILE } else { Join-Path $DshHome 'storages/workspace.json' }
 $script:IslandWorkspaceFile = $WorkspaceFile
-$StateDir = if ($env:DSH_ISLAND_STATE_DIR) { $env:DSH_ISLAND_STATE_DIR } else { Join-Path $env:APPDATA 'DshIsland' }
+# smoke 模式默认用临时状态目录：它们会真的写 settings.json（ClickThroughSmoke 会把 clickThrough 置 true），
+# 落到真实目录就会改掉用户的鼠标穿透开关，也会让紧随其后的 -ClickThroughPollSmoke 从「先关一次」开始而全报 false。
+$StateDir = if ($env:DSH_ISLAND_STATE_DIR) { $env:DSH_ISLAND_STATE_DIR }
+  elseif ($Smoke -or $UiSmoke -or $ClickThroughSmoke -or $ClickThroughPollSmoke) { Join-Path ([System.IO.Path]::GetTempPath()) ('DshIslandSmoke-' + $PID) }
+  else {
+    # 不要把 $env:APPDATA 直接喂给 Join-Path：从计划任务/服务/精简启动器起的进程里它是空的，
+    # Join-Path 会因 Path 为 null 抛错，$ErrorActionPreference='Stop' 下整个岛启动即死。
+    $appData = if ($env:APPDATA) { $env:APPDATA } else { [Environment]::GetFolderPath('ApplicationData') }
+    if (-not $appData) { $appData = [System.IO.Path]::GetTempPath() }
+    Join-Path $appData 'DshIsland'
+  }
 if (-not (Test-Path $StateDir)) { New-Item -ItemType Directory -Path $StateDir -Force | Out-Null }
 $SettingsFile = Join-Path $StateDir 'settings.json'
 $MarketSettings = if ($env:DSH_ISLAND_MARKET_SETTINGS) { $env:DSH_ISLAND_MARKET_SETTINGS } else { Join-Path $PSScriptRoot 'dsh-island.settings.json' }
@@ -697,8 +707,9 @@ function Invoke-IslandAbort {
       $body = @{ sessionId = $sid } | ConvertTo-Json -Compress
       $resp = Invoke-RestMethod -Uri ("http://127.0.0.1:$port/abort") -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 5
       if ($resp -and $resp.ok) { return 'ok' }
-      # 没有在跑的轮次：不算失败，也不该退化成抢前台点停止按钮。
-      if ($resp -and $resp.reason -eq 'not-running') { return 'idle' }
+      # 没有在跑的轮次（含「选中的是一个已经没有活 agent 的旧会话」）：都不算失败，
+      # 更不能退化成抢前台点 DSH 停止按钮 —— 那会停掉另一个正在跑的会话。
+      if ($resp -and ($resp.reason -eq 'not-running' -or $resp.reason -eq 'no-agent')) { return 'idle' }
     }
   } catch { Write-IslandDebug ('abort api: ' + $_.Exception.Message) }
   return 'fallback'
@@ -1535,25 +1546,31 @@ function Update-Island {
   $badge = ''
   if ([int]$s.activeCount -gt 1) { $badge = '+' + ([int]$s.activeCount - 1) }
   $compactSig = ($primary + '|' + $uiColor + '|' + $header + '|' + $paused + '|' + $hasTask + '|' + $s.ratio + '|' + $s.task + '|' + $badge + '|' + $contextColor + '|' + [int]$showCompletion)
+  # 状态提示（打断/暂停反馈）也要参与紧凑态签名：按钮点完岛会立刻收起，
+  # 提示只有画在紧凑态的第二行才看得见。
+  $compactSig += ('|' + $(if ($nowMs -lt $script:flashUntil) { [string]$script:flashText } else { '' }))
   $expandSig = ($s.task + '|' + $s.total + '|' + $s.done + '|' + $s.current + '|' + $s.today.turns + '|' + $s.today.toolCalls + '|' + $s.today.tokens + '|' + $s.today.wallMs + '|' + $s.contextPct + '|' + $s.contextText + '|' + $s.stepNow + '|' + $s.modelShort + '|' + $s.sessionTitle + '|' + $clock + '|' + $date + '|' + $paused + '|' + $hasTask + '|' + $sessionsSig)
   $compactChanged = ($compactSig -ne $script:lastCompactSig)
   $script:lastCompactSig = $compactSig
   $expandVisible = ($Expand.Visibility -eq 'Visible') -or $script:pinned
   $expandNeeds = $expandVisible -and ($expandSig -ne $script:lastExpandRenderedSig)
   $rebuildLists = $expandVisible -and ($listSig -ne $script:lastListSig)
+  $flashActive = ($nowMs -lt $script:flashUntil) -and [bool]$script:flashText
+  $secondaryShown = $(if ($flashActive) { [string]$script:flashText } else { $secondary })
   if (-not $compactChanged -and -not $expandNeeds -and -not $rebuildLists) {
     if ($PrimaryText.Text -ne $primary) { $PrimaryText.Text = $primary }
-    if ($SecondaryText.Text -ne $secondary) { $SecondaryText.Text = $secondary }
+    if ($SecondaryText.Text -ne $secondaryShown) { $SecondaryText.Text = $secondaryShown }
     if ($RightText.Text -ne $right) { $RightText.Text = $right }
     return
   }
   if ($compactChanged) {
     $PrimaryText.Text = $primary
-    $SecondaryText.Text = $secondary
+    $SecondaryText.Text = $secondaryShown
     $RightText.Text = $right
     $HeaderTitle.Text = $header
     Set-Brush $PrimaryText 'Foreground' (Get-IslandTextColor 'primary')
-    Set-Brush $SecondaryText 'Foreground' (Get-IslandTextColor 'secondary')
+    if ($flashActive) { Set-Brush $SecondaryText 'Foreground' (Get-IslandTextColor 'primary') }
+    else { Set-Brush $SecondaryText 'Foreground' (Get-IslandTextColor 'secondary') }
     Set-Brush $RightText 'Foreground' $uiColor
     Set-Brush $HeaderDot 'Fill' $uiColor
     Set-Brush $HeaderTitle 'Foreground' $uiColor
@@ -1975,7 +1992,7 @@ function Copy-IslandDiagnostics {
       '缓存目录: ' + $CacheDir
     )
     $text = ($lines -join [Environment]::NewLine)
-    $file = Join-Path $env:TEMP 'dsh-island-diagnostic.txt'
+    $file = Join-Path ([System.IO.Path]::GetTempPath()) 'dsh-island-diagnostic.txt'
     Set-Content -LiteralPath $file -Value $text -Encoding UTF8
     $copied = $false
     try { [System.Windows.Forms.Clipboard]::SetText($text); $copied = $true } catch { }
@@ -2004,6 +2021,14 @@ function Test-IslandFullscreenForeground {
     $scr = [System.Windows.Forms.Screen]::FromHandle($fg)
     if (-not $scr) { return $false }
     $b = $scr.Bounds
+    # 只看岛自己所在的那块屏：副屏放全屏视频/游戏时，不该把主屏上的岛一起藏掉。
+    try {
+      $hIsland = [System.Windows.Interop.WindowInteropHelper]::new($win).Handle
+      if ($hIsland -ne [IntPtr]::Zero) {
+        $islandScr = [System.Windows.Forms.Screen]::FromHandle($hIsland)
+        if ($islandScr -and ($islandScr.DeviceName -ne $scr.DeviceName)) { return $false }
+      }
+    } catch { }
     $tol = 2
     return (($r.Left -le ($b.Left + $tol)) -and ($r.Top -le ($b.Top + $tol)) -and ($r.Right -ge ($b.Right - $tol)) -and ($r.Bottom -ge ($b.Bottom - $tol)))
   } catch { return $false }
@@ -2345,6 +2370,10 @@ if ($ClickThroughPollSmoke) {
     $script:hotkeyRegistered = $false
     $script:hotkeyPollCandidate = [pscustomobject]@{ name = 'Ctrl+Alt+Shift+U'; mods = ([W32]::MOD_CONTROL -bor [W32]::MOD_ALT -bor [W32]::MOD_SHIFT -bor [W32]::MOD_NOREPEAT); vk = 0x55 }
     $script:hotkeyPollDown = $false
+    # 断言的是「按一次开、再按一次关」的行为，与文件里上次留下的值无关：
+    # 先把内存态归零，否则状态目录里 clickThrough 已是 true 时，第一次按键变成「关」，三个断言全假。
+    $script:islandSettings.clickThrough = $false
+    [void](Apply-IslandClickThrough $false)
     $before = [W32]::HasClickThrough($h)
     $script:testKeyState = @{ 0x11 = 0x8001; 0x12 = 0x8001; 0x10 = 0x8001; 0x55 = 0x8001 }
     Test-IslandHotkeyPoll

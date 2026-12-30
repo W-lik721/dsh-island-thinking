@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.6] - 2026-12-30
+
+### Fixed
+
+- 选中的会话已经没有活 agent 时（`/abort` 回 `no-agent`），岛上的「打断」仍会退化成「抢前台 + 按坐标点 DSH 停止按钮」，可能停掉另一个正在跑的会话。现在 `no-agent` 与 `not-running` 一样按「当前没有在跑的回复」处理；只有控制服务不可达（旧宿主或取快照失败）才走坐标点击兜底。
+
+- 「打断」「暂停」的反馈文字原来只写在展开面板的右上角，而按钮点完会立刻收起面板，等于用户看不到任何提示。现在同时写进紧凑态第二行（用主文字色提高可读性），1.6 秒后自动恢复日期/任务信息。
+
+- 三个需要真端口的测试原来随机取 49000–50899，撞上 Windows 的 WinNAT/Hyper-V 保留端口段时会以 `listen EACCES` 直接崩测试（插件本身没问题）。新增 `port-pick.mjs`：先在候选端口真绑一次，绑得上才交给 `index.js`，绑不上就换下一个。原来还漏了 `test-hardening.mjs`、`test-exit-cleanup.mjs`、`test-port-self-heal.mjs`、`test-reload-exit-cleanup.mjs` 四个同款随机端口（全量跑时随机挂一个），一并改走 `pickPort()`；此后连跑 3 轮 27/27 稳定。
+
+- 手动跑 `-ClickThroughSmoke` 会把 `clickThrough: true` 写进真实的 `%APPDATA%\DshIsland\settings.json`（等于悄悄替用户打开鼠标穿透），并让紧接着的 `-ClickThroughPollSmoke` 从「先关一次」开始，三个断言全报 false。现在 smoke 模式默认用临时状态目录，`-ClickThroughPollSmoke` 也先把内存态归零再断言；`test-click-through.mjs` 增加「同一状态目录先跑样式 smoke 再跑 poll smoke」的顺序无关性用例。
+
+- 全屏自动隐藏原来只要前台有全屏窗口就藏，不管那块屏是不是岛所在的屏——副屏放全屏视频/游戏时，主屏的岛也被藏掉。现在先比 `Screen.FromHandle(岛窗口).DeviceName` 与前台窗口所在屏，不同屏就不隐藏（`Test-IslandFullscreenForeground`），`test-island-actions.mjs` 加 `fullscreenPerIslandScreen` 断言。
+
+- 会话注册表的 5 秒扫-描节流带了 `-and $script:IslandSessions.Count -gt 0`，列表被工作区筛选成空时（例如切到另一个工作区）每个 tick 都会重扫目录并对最多 120 个投影取 FileInfo。现在节流只看时间，新增 `test-sessions-throttle.mjs` 断言「空列表下第二次调用不重扫」。
+
+- 状态目录原来直接 `Join-Path $env:APPDATA 'DshIsland'`：从计划任务、服务或精简启动器起的进程里 `APPDATA` 为空，`Join-Path` 会因 `Path` 为 null 抛错，而脚本开了 `$ErrorActionPreference='Stop'`，结果是岛一启动就死、看门狗反复拉起。现在为空时退回 `[Environment]::GetFolderPath('ApplicationData')`，再不行才用临时目录；诊断文件也改用 `GetTempPath()`。`test-island-actions.mjs` 增加两条源码断言。
+
 ## [1.5.5] - 2026-12-30
 
 ### Fixed

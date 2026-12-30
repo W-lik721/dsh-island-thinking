@@ -64,6 +64,15 @@ try {
     console.error(pollOutput || error.message);
     throw error;
   }
+  // 顺序无关性：-ClickThroughSmoke 会把 clickThrough 写成 true，若紧接着在同一个状态目录跑
+  // -ClickThroughPollSmoke，旧版本会从「先关一次」开始而全报 false，并把用户的真实开关改掉。
+  const orderEnv = { ...env };
+  const orderOutput = execFileSync(pwsh, ['-STA', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-ClickThroughPollSmoke'], {
+    encoding: 'utf8', windowsHide: true, timeout: 30000, env: orderEnv,
+  });
+  const orderLine = String(orderOutput).split(/\r?\n/).find((item) => item.startsWith('CLICK_THROUGH_POLL_SMOKE '));
+  if (!orderLine) throw new Error('CLICK_THROUGH_POLL_SMOKE (after style smoke) output missing');
+  const orderPoll = JSON.parse(orderLine.slice('CLICK_THROUGH_POLL_SMOKE '.length));
   const pollLine = String(pollOutput).split(/\r?\n/).find((item) => item.startsWith('CLICK_THROUGH_POLL_SMOKE '));
   if (!pollLine) throw new Error('CLICK_THROUGH_POLL_SMOKE output missing');
   const poll = JSON.parse(pollLine.slice('CLICK_THROUGH_POLL_SMOKE '.length));
@@ -84,6 +93,8 @@ try {
     pollQuick: poll.quick === true,
     pollVk: poll.vk === 0x55,
     pollPersisted: pollSettings.clickThrough === false,
+    smokeStateIsolated: /elseif \(\$Smoke -or \$UiSmoke -or \$ClickThroughSmoke -or \$ClickThroughPollSmoke\) \{ Join-Path/.test(fs.readFileSync(script, 'utf8')),
+    pollAfterStyleSmoke: orderPoll.on === true && orderPoll.off === true,
   };
   console.log(JSON.stringify({ result, settings, poll, pollSettings, checks, all: Object.values(checks).every(Boolean) }, null, 2));
   exitCode = Object.values(checks).every(Boolean) ? 0 : 1;
