@@ -27,6 +27,11 @@ const checks = {
   diagnosticUsesTempPath: code.includes("Join-Path ([System.IO.Path]::GetTempPath()) 'dsh-island-diagnostic.txt'"),
   // 全屏隐藏必须按岛自身所在屏判断，否则副屏全屏会把岛一起藏掉。
   fullscreenPerIslandScreen: code.includes('$islandScr.DeviceName -ne $scr.DeviceName'),
+  // 悬停收起要有宽限，否则鼠标掠过边缘面板就抖没了。
+  hoverLeaveGrace: code.includes('$hoverOut') && code.includes('FromMilliseconds(320)'),
+  // 右键菜单要能看出鼠标穿透的当前状态。
+  clickThroughMenuChecked: code.includes('$miPen.IsCheckable = $true'),
+  menuHideToggle: code.includes("Add-IslandMenuItem '隐藏灵动岛'"),
 };
 checks.all = Object.values(checks).every(Boolean);
 console.log(JSON.stringify(checks, null, 2));

@@ -1424,6 +1424,18 @@ function Update-Island {
   $cfg = Read-IslandSettings
   Apply-IslandSkin ([bool]$cfg.transparent)
   [void](Apply-IslandClickThrough ([bool]$cfg.clickThrough))
+  # 菜单的勾选与文案跟随当前状态：否则点了「鼠标穿透」「切换主题」之后看不出当前值。
+  try {
+    $pen = [bool]$cfg.clickThrough
+    if ($script:miPen -and ([bool]$script:miPen.IsChecked -ne $pen)) { $script:miPen.IsChecked = $pen }
+    if ($script:trayPen -and ([bool]$script:trayPen.Checked -ne $pen)) { $script:trayPen.Checked = $pen }
+    $themeText = '主题：' + $(switch ($script:themeMode) { 'auto' { '自动' } 'light' { '浅色' } default { '深色' } })
+    if ($script:miTheme -and ([string]$script:miTheme.Header -ne $themeText)) { $script:miTheme.Header = $themeText }
+    if ($script:trayTheme -and ([string]$script:trayTheme.Text -ne $themeText)) { $script:trayTheme.Text = $themeText }
+    $hideText = $(if ($script:manualHidden) { '显示灵动岛' } else { '隐藏灵动岛' })
+    if ($script:miHide -and ([string]$script:miHide.Header -ne $hideText)) { $script:miHide.Header = $hideText }
+    if ($script:trayShow -and ([string]$script:trayShow.Text -ne $hideText)) { $script:trayShow.Text = $hideText }
+  } catch { }
   if (-not $script:hotkeyRegistered -and ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge $script:hotkeyNextTry)) {
     try {
       $hHot = [System.Windows.Interop.WindowInteropHelper]::new($win).Handle
@@ -1718,10 +1730,14 @@ $CompactRow.Add_MouseLeftButtonUp({
   } catch { }
 })
 $hover = New-Object System.Windows.Threading.DispatcherTimer
-$hover.Interval = [TimeSpan]::FromMilliseconds(700)
+$hover.Interval = [TimeSpan]::FromMilliseconds(450)
 $hover.Add_Tick({ $hover.Stop(); Set-ExpandVisibility $true; $CompactRow.Visibility = 'Collapsed'; $script:lastExpandRenderedSig = ''; Center-Soon; try { Update-Island } catch { } })
-$Root.Add_MouseEnter({ if (-not $script:pinned) { $hover.Start() } })
-$Root.Add_MouseLeave({ $hover.Stop(); if (-not $script:pinned) { Set-ExpandVisibility $false; $CompactRow.Visibility = 'Visible'; Center-Soon } })
+# 收起留 320ms 宽限：鼠标掠过边缘（或去点右键菜单）时不会瞬间把面板收掉。
+$hoverOut = New-Object System.Windows.Threading.DispatcherTimer
+$hoverOut.Interval = [TimeSpan]::FromMilliseconds(320)
+$hoverOut.Add_Tick({ $hoverOut.Stop(); if (-not $script:pinned) { Set-ExpandVisibility $false; $CompactRow.Visibility = 'Visible'; Center-Soon } })
+$Root.Add_MouseEnter({ $hoverOut.Stop(); if (-not $script:pinned) { $hover.Start() } })
+$Root.Add_MouseLeave({ $hover.Stop(); if (-not $script:pinned) { $hoverOut.Stop(); $hoverOut.Start() } })
 
 $BtnPause.Add_Click({
   try {
@@ -1788,7 +1804,10 @@ function Add-IslandMenuItem([string]$text) { $mi = New-Object System.Windows.Con
 $miExpand = Add-IslandMenuItem '展开/收起'
 $miExpand.Add_Click({ try { if ($script:pinned) { Collapse-Island } else { $script:pinned = $true; $BtnCollapse.Visibility = 'Visible'; Set-ExpandVisibility $true; $CompactRow.Visibility = 'Collapsed'; $script:lastExpandRenderedSig = ''; try { Update-Island } catch { }; Center-Soon } } catch { } })
 $miPen = Add-IslandMenuItem '鼠标穿透'
+$miPen.IsCheckable = $true
 $miPen.Add_Click({ try { Toggle-IslandClickThrough } catch { } })
+$miHide = Add-IslandMenuItem '隐藏灵动岛'
+$miHide.Add_Click({ try { Set-IslandManualHidden (-not $script:manualHidden) } catch { } })
 $miTheme = Add-IslandMenuItem '主题：自动'
 $miTheme.Add_Click({ try {
   $script:themeMode = switch ($script:themeMode) { 'auto' { 'light' } 'light' { 'dark' } default { 'auto' } }
@@ -1809,6 +1828,7 @@ if (-not $Smoke -and -not $UiSmoke -and -not $ClickThroughSmoke -and -not $Click
   try {
     $script:trayMenu = New-Object System.Windows.Forms.ContextMenuStrip
     $miTrayShow = $script:trayMenu.Items.Add('显示/隐藏灵动岛')
+    $script:trayShow = $miTrayShow
     $miTrayShow.Add_Click({ try { Set-IslandManualHidden (-not $script:manualHidden) } catch { } })
     $miTrayExpand = $script:trayMenu.Items.Add('展开/收起')
     $miTrayExpand.Add_Click({ try {
@@ -1823,8 +1843,11 @@ if (-not $Smoke -and -not $UiSmoke -and -not $ClickThroughSmoke -and -not $Click
       }
     } catch { } })
     $miTrayPen = $script:trayMenu.Items.Add('鼠标穿透')
+    $miTrayPen.CheckOnClick = $false
+    $script:trayPen = $miTrayPen
     $miTrayPen.Add_Click({ try { Toggle-IslandClickThrough } catch { } })
     $miTrayTheme = $script:trayMenu.Items.Add('切换主题')
+    $script:trayTheme = $miTrayTheme
     $miTrayTheme.Add_Click({ try {
       $script:themeMode = switch ($script:themeMode) { 'auto' { 'light' } 'light' { 'dark' } default { 'auto' } }
       $script:appliedLight = $null
