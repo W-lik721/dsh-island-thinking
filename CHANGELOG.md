@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.10] - 2026-12-30
+
+### Fixed
+
+- 「暂停」按钮点了没反应：它一直在 DSH 窗口里按名字找「暂停」按钮再点像素坐标，宿主根本没有这个按钮，所以永远返回「没找到按钮」。现在和宿主面板同一条路：控制服务新增 POST /task-control，用 commands 服务执行 /deep-ptc-task-control 命令（op=pause|resume，via=panel）—— 暂停写一条 hold 记录（真正的「等我」语义，会挡住后续改文件/跑命令的自动推进），恢复带 rev 校验并自动续跑一轮。
+- snapshot 增加 rev 字段（取自 deepPtcTask 投影），恢复时带上它；rev 过期时按钮提示「任务状态已变化，请刷新再试」，不再假装成功。
+- 旧宿主没有 commands 服务时仍退回原来「找宿主按钮」的老路，行为不倒退。
+- `/task-control` 把结果读错了层：`commands.execute()` 返回的是 `{ commandId, result: { kind, text } }`，代码直接读 `out.kind`/`out.text`，于是**任何**结果都算成功、提示文字为空 —— 暂停失败（rev 过期、非 Deep PTC 会话、命令没注册）时按钮照样显示「已暂停」，等于开始说谎。现在按 `result` 解包，错误原样回显；测试桩也换成真实壳子的形状，这类错不会再被桩掩盖。
+- 暂停失败时不再抢前台按坐标点 DSH 窗口：新宿主明确拒绝（非 Deep PTC 会话、rev 过期、没有 agent）只把原因提示出来；只有旧宿主（没有 commands 服务）才回退去找宿主按钮。
+- 打断/暂停其实一直没生效：宿主里 agent 的 id 是 `session-<uuid>`，快照和接口传的是裸 uuid，`agents.get()` 永远拿不到，于是「打断」自 1.5.5 起一直返回 no-agent、被当成「当前没有在跑的回复」，从未真的 cancel。现在 `findAgent()` 依次试裸 id、`session-` 前缀 id，再扫 `agents.list()` 比对 `it.id`/`it.session.id`，打断与暂停都走它。活探针已从 `hasAgent:false` 变为命中。
+- 「退出灵动岛」（右键菜单与托盘菜单）形同虚设：两处都只 `$win.Close()`，不写 `settings.enabled`，而控制服务的 watchdog 每 3 秒看到「启用中但进程不在」就重新拉起一个岛 —— 退出最多 3 秒后原地复活。现在统一走 `Invoke-IslandQuit`：先原子写 `enabled=false`，再 POST `/stop`（控制服务会顺手杀掉进程），只有没有控制端口时才退回关窗。测试断言 `quitDisablesBeforeClose` / `exitMenusUseQuit`。
+- 关掉「仅在后台显示」后岛回不来：DSH 在前台时岛会隐藏并**停掉主定时器**，只靠 WinEvent 的前台切换事件唤醒；而关这一项是纯设置变化，没有任何窗口事件，于是岛一直藏着直到进程重启。现在自动隐藏时无条件保留 8 秒兜底轮询（隐藏态下只读设置，不重绘），手动「显示灵动岛」时再停掉它。测试断言 `autoHiddenKeepsFallbackPoll` / `manualUnhideStopsFallbackPoll`。
+- 手动隐藏后菜单文案不同步：点「隐藏灵动岛」会停掉主定时器，而菜单文字是在 `Update-Island` 里刷新的，于是右键/托盘菜单一直显示「隐藏灵动岛」，看起来像没生效、得点两次才恢复。现在文案在 `Set-IslandManualHidden` 里就地更新。测试断言 `manualHideUpdatesMenuLabel`。
+- `/state` 每 3 秒被设置卡轮询，却调 `isRunning({ force: true })` 强制做一次 CIM 全量进程发现：岛没在跑时，每次轮询都要现起一个 pwsh 扫进程（几百毫秒 CPU），正好抵消了发现 TTL 的意义。现在去掉 force，只靠 pidfile 的活进程判断（实时且便宜），发现 TTL 保持 20 秒。测试断言 `discoveryTtlGuard`：缓存过期后单次 /state 不再产生新 probe。
+
 ## [1.5.9] - 2026-12-30
 
 ### Changed

@@ -366,7 +366,7 @@ function Update-SnapshotSessionFields($snap, $selected, $path) {
 function New-IslandEmptySnapshot([string]$sessionId) {
   return [pscustomobject]@{
     color = '#64D2FF'; state = '读取中'; narr = '读取中'; pct = ''; task = ''; ratio = 0.0
-    paused = $false; idle = $true; hasTask = $false; total = 0; done = 0; current = ''; turnWork = $false
+    paused = $false; idle = $true; hasTask = $false; total = 0; done = 0; current = ''; turnWork = $false; rev = [long]0
     sessionTitle = ''; contextPct = 0; contextText = ''; stepNow = 0; modelShort = ''
     sessionId = $sessionId; sessionCount = 0; activeCount = 0; sessionPinned = $false; sessionList = @()
     turnStartedAt = 0
@@ -399,7 +399,7 @@ function Get-Snapshot {
   $script:lastTicks = $ticks
   $snap = [pscustomobject]@{
     color = '#64D2FF'; state = '空闲'; narr = '空闲'; pct = ''; task = ''; ratio = 0.0
-    paused = $false; idle = $true; hasTask = $false; total = 0; done = 0; current = ''; turnWork = $false
+    paused = $false; idle = $true; hasTask = $false; total = 0; done = 0; current = ''; turnWork = $false; rev = [long]0
     sessionTitle = ''; contextPct = 0; contextText = ''; stepNow = 0; modelShort = ''
     sessionId = ''; sessionCount = 0; activeCount = 0; sessionPinned = $false; sessionList = @()
     turnStartedAt = 0
@@ -435,6 +435,7 @@ function Get-Snapshot {
     $dt = $rows.deepPtcTask.val
     if ($dt) {
       $snap.paused = [bool]$dt.paused
+      if ($null -ne $dt.rev) { $snap.rev = [long]$dt.rev }
       $vers = @($dt.versions)
       $ver = $null
       if ($vers.Count -gt 0) { $ver = $vers[$vers.Count - 1] }
@@ -712,6 +713,31 @@ function Invoke-IslandAbort {
     }
   } catch { Write-IslandDebug ('abort api: ' + $_.Exception.Message) }
   return 'fallback'
+}
+
+# 暂停/恢复：宿主面板走的是 /deep-ptc-task-control 命令，这里转发给控制服务。
+# 返回 'ok' / 'stale'（rev 变了）/ 'fail'。
+function Invoke-IslandTaskControl([string]$op, [long]$rev) {
+  try {
+    $port = [int]$env:DSH_ISLAND_CONTROL_PORT
+    if ($port -le 0 -or $port -gt 65535) { return 'fail' }
+    $s = Get-Snapshot
+    $sid = if ($s) { [string]$s.sessionId } else { '' }
+    $payload = @{ sessionId = $sid; op = $op }
+    if ($op -eq 'resume') { $payload.rev = $rev }
+    $body = $payload | ConvertTo-Json -Compress
+    $resp = Invoke-RestMethod -Uri ("http://127.0.0.1:$port/task-control") -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 8
+    if ($resp -and $resp.ok) { return 'ok' }
+    $txt = if ($resp) { [string]$resp.text } else { '' }
+    $reason = if ($resp) { [string]$resp.reason } else { '' }
+    if ($txt) { $script:pauseErrorText = $txt }
+    if ($reason -match 'no-command|no-commands-service|no-agents-service') { return 'legacy' }
+    if ($reason -eq 'rejected' -and $txt -match 'rev|stale|任务状态已变化') { return 'stale' }
+    # 新宿主明确拒绝（非 Deep PTC 会话、rev 过期、没有 agent）：这不是「老宿主」，绝不能退化成
+    # 抢前台点 DSH 按钮 —— 那会在用户看着另一个会话时按坐标点到不该点的地方。
+    if ($reason) { return 'denied' }
+    return 'fail'
+  } catch { Write-IslandDebug ('task-control api: ' + $_.Exception.Message); return 'fail' }
 }
 
 function Set-IslandStatus([string]$text, [int]$holdMs = 1600) {
@@ -1427,7 +1453,10 @@ function Update-BackgroundVisibility([bool]$previewNow) {
         Hide-IslandWindow
         try { [CacheSignal]::Stop() } catch { }
         try { $timer.Stop() } catch { }
-        if ($script:winEventHook -eq [IntPtr]::Zero) { try { if ($script:hiddenPollTimer) { $script:hiddenPollTimer.Start() } } catch { } }
+        # 主定时器停掉了。WinEvent 只覆盖「前台窗口切换」，而用户在设置里关掉
+        # 「仅在后台显示」这类纯配置变化不会产生任何窗口事件 —— 没有这条兜底轮询，
+        # 岛会一直藏着直到进程重启。8 秒一次，隐藏态下 Update-Island 只做设置读取。
+        try { if ($script:hiddenPollTimer) { $script:hiddenPollTimer.Start() } } catch { }
       }
     } elseif ($script:islandHidden) {
       $script:islandHidden = $false; Show-IslandWindow
@@ -1440,6 +1469,11 @@ function Update-BackgroundVisibility([bool]$previewNow) {
 }
 function Set-IslandManualHidden([bool]$on) {
   $script:manualHidden = $on
+  # 手动隐藏会把主定时器一起停掉，Update-Island 里那段菜单同步就再也不会跑；
+  # 文案必须在这里改，否则右键菜单一直显示「隐藏灵动岛」，像是点不动。
+  $hideText = $(if ($on) { '显示灵动岛' } else { '隐藏灵动岛' })
+  try { if ($script:miHide) { $script:miHide.Header = $hideText } } catch { }
+  try { if ($script:trayShow) { $script:trayShow.Text = $hideText } } catch { }
   if ($on) { Update-BackgroundVisibility $false; try { Update-IslandTray $script:trayColor '' $true } catch { }; return }
   $script:previewUntil = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 5000
   # 全屏隐藏与手动隐藏是两套状态：全屏期间点过「隐藏」时 islandHidden 仍是 false，
@@ -1448,6 +1482,7 @@ function Set-IslandManualHidden([bool]$on) {
   $script:fullscreenHidden = $false
   $script:islandHidden = $false
   Show-IslandWindow
+  try { if ($script:hiddenPollTimer) { $script:hiddenPollTimer.Stop() } } catch { }
   try { if ($env:DSH_ISLAND_NO_TIMER -ne '1') { $timer.Start() } } catch { }
   try { Update-IslandTray $script:trayColor '' $false } catch { }
   try { Update-Island } catch { }
@@ -1771,13 +1806,26 @@ $BtnPause.Add_Click({
   try {
     $s = Get-Snapshot
     $isPaused = [bool]($s -and $s.paused)
-    if ($isPaused) { $names = @('继续', '恢复', 'resume') } else { $names = @('暂停') }
-    $hit = Invoke-DshButton $names
-    if ($hit) {
-      Set-IslandStatus ('已点 ' + $hit)
-      Schedule-IslandRefresh 700
+    $op = if ($isPaused) { 'resume' } else { 'pause' }
+    $rev = if ($s -and $null -ne $s.rev) { [long]$s.rev } else { -1 }
+    $script:pauseErrorText = ''
+    $r = Invoke-IslandTaskControl $op $rev
+    if ($r -eq 'ok') {
+      Set-IslandStatus $(if ($isPaused) { '已恢复' } else { '已暂停' })
+    } elseif ($r -eq 'stale') {
+      Set-IslandStatus '任务状态已变化，请刷新再试'
+    } elseif ($r -eq 'denied') {
+      Set-IslandStatus $(if ($script:pauseErrorText) { $script:pauseErrorText } else { '宿主拒绝了这次暂停' })
+    } elseif ($r -eq 'legacy') {
+      # 只有旧宿主（没有 commands 服务）才退回「找宿主按钮」的老路。
+      $names = if ($isPaused) { @('继续', '恢复', 'resume') } else { @('暂停') }
+      $hit = try { Invoke-DshButton $names } catch { $null }
+      if ($hit) { Set-IslandStatus ('已点 ' + $hit) }
+      else { Set-IslandStatus $(if ($script:pauseErrorText) { $script:pauseErrorText } else { '暂停失败: 宿主没有任务控制接口' }) }
+    } else {
+      Set-IslandStatus $(if ($script:pauseErrorText) { $script:pauseErrorText } else { '暂停失败: 控制服务没响应' })
     }
-    else { Set-IslandStatus ('没找到按钮: ' + ($names -join '/')) }
+    Schedule-IslandRefresh 700
   } catch { Set-IslandStatus ('暂停失败: ' + $_.Exception.Message) }
   try { Collapse-Island } catch { }
 })
@@ -1827,6 +1875,24 @@ $SessionBadge.Add_MouseLeftButtonUp({
   } catch { }
 })
 
+function Invoke-IslandQuit {
+  # 「退出」必须先停用再关窗：控制服务 watchdog 每几秒看一次 settings.enabled，
+  # 只关窗会被当成崩溃重新拉起来，退出形同虚设。
+  $disabled = $false
+  try { $disabled = [bool](Save-IslandSettingsPatch @{ enabled = $false }) } catch { }
+  try { $script:islandSettings.enabled = $false } catch { }
+  try {
+    $port = [int]$env:DSH_ISLAND_CONTROL_PORT
+    if ($port -gt 0 -and $port -le 65535) {
+      # /stop 会顺手杀掉本进程，所以放最后，成功就不再依赖关窗。
+      Invoke-RestMethod -Uri ("http://127.0.0.1:$port/stop") -Method Post -ContentType 'application/json' -Body '{}' -TimeoutSec 2 | Out-Null
+      return
+    }
+  } catch { Write-IslandDebug ('quit: ' + $_.Exception.Message) }
+  if (-not $disabled) { Write-IslandDebug 'quit: settings were not persisted' }
+  try { $win.Close() } catch { }
+}
+
 $script:islandMenu = New-Object System.Windows.Controls.ContextMenu
 function Add-IslandMenuItem([string]$text) { $mi = New-Object System.Windows.Controls.MenuItem; $mi.Header = $text; [void]$script:islandMenu.Items.Add($mi); return $mi }
 $miExpand = Add-IslandMenuItem '展开/收起'
@@ -1850,7 +1916,7 @@ $miDiag.Add_Click({ try { Copy-IslandDiagnostics } catch { } })
 $miOpen = Add-IslandMenuItem '打开 Harness'
 $miOpen.Add_Click({ try { [void](Activate-DshWindow) } catch { } })
 $miExit = Add-IslandMenuItem '退出灵动岛'
-$miExit.Add_Click({ try { $win.Close() } catch { } })
+$miExit.Add_Click({ try { Invoke-IslandQuit } catch { } })
 $Root.ContextMenu = $script:islandMenu
 if (-not $Smoke -and -not $UiSmoke -and -not $ClickThroughSmoke -and -not $ClickThroughPollSmoke) {
   try {
@@ -1891,7 +1957,7 @@ if (-not $Smoke -and -not $UiSmoke -and -not $ClickThroughSmoke -and -not $Click
     $miTrayOpen = $script:trayMenu.Items.Add('打开 Harness')
     $miTrayOpen.Add_Click({ try { [void](Activate-DshWindow) } catch { } })
     $miTrayExit = $script:trayMenu.Items.Add('退出灵动岛')
-    $miTrayExit.Add_Click({ try { $win.Close() } catch { } })
+    $miTrayExit.Add_Click({ try { Invoke-IslandQuit } catch { } })
     $script:tray = New-Object System.Windows.Forms.NotifyIcon
     $script:tray.ContextMenuStrip = $script:trayMenu
     $script:tray.Text = '灵动岛'

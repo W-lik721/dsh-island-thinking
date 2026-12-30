@@ -54,10 +54,12 @@ try {
   await Promise.all(Array.from({ length: 6 }, () => fetch(stateUrl).then((r) => r.json())));
   checks.cacheDedup = countProbes() - afterFirst === 0;
   checks.dedupProbes = afterFirst + '->' + countProbes();
+  // 1200ms 现值缓存过期后仍不该再起 pwsh：CIM 全量发现受 DISCOVERY_TTL_MS(20s) 保护。
+  // /state 每 3 秒被面板轮询，绝不能退化成每 3 秒 spawn 一个 pwsh 扫进程。
   await sleep(1300);
   const beforeExpire = countProbes();
   await fetch(stateUrl).then((r) => r.json());
-  checks.cacheExpires = countProbes() - beforeExpire === 1;
+  checks.discoveryTtlGuard = countProbes() - beforeExpire === 0;
   checks.expireProbes = beforeExpire + '->' + countProbes();
 
   const bad = await fetch(stateUrl.replace('/state', '/settings'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{bad json' });

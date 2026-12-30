@@ -12,6 +12,9 @@ const stopClick = stopBlock.indexOf('[W32]::Click');
 const unhideStart = code.indexOf('function Set-IslandManualHidden');
 const unhideEnd = code.indexOf('\nfunction ', unhideStart + 10);
 const unhideBlock = unhideStart >= 0 && unhideEnd > unhideStart ? code.slice(unhideStart, unhideEnd) : '';
+const pauseStart = code.indexOf('$BtnPause.Add_Click');
+const pauseEnd = code.indexOf('$BtnStop.Add_Click');
+const pauseBlock = pauseStart >= 0 && pauseEnd > pauseStart ? code.slice(pauseStart, pauseEnd) : '';
 const expandStart = code.indexOf("Add-IslandMenuItem") >= 0 ? code.indexOf("$miTrayExpand.Add_Click") : -1;
 const expandBlock = expandStart >= 0 ? code.slice(expandStart, code.indexOf('} catch { } })', expandStart)) : '';
 const checks = {
@@ -24,6 +27,10 @@ const checks = {
   headerUsesFlash: code.includes('$script:flashText') && code.includes('$script:flashUntil'),
   // 按钮点完岛会立刻收起，提示必须同时落进紧凑态第二行，否则用户看不到任何反馈。
   compactShowsFlash: code.includes('$secondaryShown') && code.includes('$SecondaryText.Text = $secondaryShown'),
+  // 新宿主明确拒绝（非 Deep PTC 会话/rev 过期）时不能退化去点 DSH 按钮抢前台；只有 legacy 才回退。
+  pauseDeniedBeforePixelFallback: pauseBlock.indexOf("'denied'") >= 0
+    && pauseBlock.indexOf('Invoke-DshButton') > pauseBlock.indexOf("'denied'")
+    && pauseBlock.indexOf("'legacy'") >= 0,
   // 选中的是没有活 agent 的旧会话时不能退化去点 DSH 停止按钮（会误停别的会话）。
   abortTreatsNoAgentAsIdle: code.includes("($resp.reason -eq 'not-running' -or $resp.reason -eq 'no-agent')"),
   // 计划任务/服务里起的进程没有 APPDATA，直接用 $env:APPDATA 拼路径会让整个岛启动即崩。
@@ -60,7 +67,46 @@ const checks = {
   trayExpandRestoresOffscreenWindow: expandBlock.includes('$script:islandHidden = $false')
     && expandBlock.includes('Show-IslandWindow')
     && !expandBlock.includes('if ($script:islandHidden) { $script:islandHidden = $false; Show-IslandWindow }'),
+  // 暂停按钮必须走 /task-control（宿主 commands 服务的 /deep-ptc-task-control），
+  // 不能在 DSH 窗口里找「暂停」按钮点坐标 —— 宿主没有那个按钮，点了永远无效。
+  // 首选必须是接口；只有接口失败才退回旧宿主的老路（点坐标）。
+  pauseUsesTaskControlApi: pauseBlock.indexOf('Invoke-IslandTaskControl $op $rev') > -1
+    && pauseBlock.indexOf('Invoke-DshButton $names') > pauseBlock.indexOf('Invoke-IslandTaskControl $op $rev'),
+  taskControlEndpoint: code.includes('function Invoke-IslandTaskControl')
+    && code.includes('/task-control'),
   planProgressRemoved: !code.includes('ProgressText') && !code.includes('PlanList') && !code.includes('Add-PlanRow'),
+  // 「退出灵动岛」只关窗会被控制服务 watchdog 当成崩溃在 3 秒内重新拉起来：
+  // 必须先写 settings.enabled=false（或 /stop），再关窗。
+  quitDisablesBeforeClose: (() => {
+    const s = code.indexOf('function Invoke-IslandQuit');
+    const e = code.indexOf('\nfunction ', s + 10);
+    const block = s >= 0 && e > s ? code.slice(s, e) : '';
+    const off = block.indexOf('enabled = $false');
+    return off >= 0 && block.indexOf('/stop') > off && block.indexOf('$win.Close()') > off;
+  })(),
+  exitMenusUseQuit: code.includes('$miExit.Add_Click({ try { Invoke-IslandQuit } catch { } })')
+    && code.includes('$miTrayExit.Add_Click({ try { Invoke-IslandQuit } catch { } })'),
+  // 自动隐藏（DSH 在前台）会停掉主定时器，只靠 WinEvent 覆盖前台切换；
+  // 「仅在后台显示」这类纯设置变化没有窗口事件，必须留一条兜底轮询，否则岛回不来。
+  autoHiddenKeepsFallbackPoll: (() => {
+    const s = code.indexOf('function Update-BackgroundVisibility');
+    const e = code.indexOf('\nfunction ', s + 10);
+    const block = s >= 0 && e > s ? code.slice(s, e) : '';
+    return block.includes('hiddenPollTimer.Start()') && !block.includes('winEventHook -eq [IntPtr]::Zero');
+  })(),
+  manualUnhideStopsFallbackPoll: (() => {
+    const s = code.indexOf('function Set-IslandManualHidden');
+    const e = code.indexOf('\nfunction ', s + 10);
+    const block = s >= 0 && e > s ? code.slice(s, e) : '';
+    return block.indexOf('hiddenPollTimer.Stop()') >= 0;
+  })(),
+  // 手动隐藏会停掉主定时器，菜单文案只能在这里就地更新，否则永远显示「隐藏灵动岛」。
+  manualHideUpdatesMenuLabel: (() => {
+    const s = code.indexOf('function Set-IslandManualHidden');
+    const e = code.indexOf('\nfunction ', s + 10);
+    const block = s >= 0 && e > s ? code.slice(s, e) : '';
+    return block.includes('$script:miHide.Header = $hideText') && block.includes('$script:trayShow.Text = $hideText');
+  })(),
 };
 checks.all = Object.values(checks).every(Boolean);
 console.log(JSON.stringify(checks, null, 2));

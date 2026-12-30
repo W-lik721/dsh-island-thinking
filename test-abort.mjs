@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 const source = path.dirname(fileURLToPath(import.meta.url));
 const code = fs.readFileSync(path.join(source, 'index.js'), 'utf8');
 const start = code.indexOf('function resolveService');
-const end = code.indexOf('export function apply');
+const end = code.indexOf('export async function taskControl');
 if (start < 0 || end <= start) throw new Error('abort block not found');
 const sandbox = { delay: () => Promise.resolve(), console };
 vm.createContext(sandbox);
@@ -33,6 +33,13 @@ try {
 
     checks.missingAgent = (await abortSession({ agents: { get: () => undefined } }, 'session-1')).reason === 'no-agent';
     checks.noService = (await abortSession({ sessions: {} }, 'session-1')).reason === 'no-sessions-service';
+
+    // 宿主里 agent 的 id 带 'session-' 前缀，快照传的是裸 uuid：两种都要命中，
+    // 否则 agents.get() 永远 undefined —— 打断会一直说「当前没有在跑的回复」。
+    const prefixed = { status: 'running', cancel: () => {} };
+    checks.prefixedId = (await abortSession({ agents: { get: id => (id === 'session-session-1' ? prefixed : undefined) } }, 'session-1')).ok === true;
+    const listed = { id: 'session-abc', session: { id: 'session-abc' }, status: 'running', cancel: () => {} };
+    checks.listScan = (await abortSession({ agents: { get: () => undefined, list: () => [listed] } }, 'abc')).ok === true;
   })();
   console.log(JSON.stringify({ checks, all: Object.values(checks).every(Boolean) }, null, 2));
   exitCode = Object.values(checks).every(Boolean) ? 0 : 1;

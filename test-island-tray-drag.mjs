@@ -39,7 +39,10 @@ checks.pulseRender = ps.includes('if ($script:islandSettings.completionPulse -ne
 
 // 隐藏态省电
 checks.hiddenPoll = ps.includes('$script:hiddenPollTimer.Interval = [TimeSpan]::FromMilliseconds(8000)')
-  && ps.includes('if ($script:winEventHook -eq [IntPtr]::Zero) { try { if ($script:hiddenPollTimer) { $script:hiddenPollTimer.Start() }');
+  && ps.includes('try { if ($script:hiddenPollTimer) { $script:hiddenPollTimer.Start() } } catch { }')
+  // 兜底轮询不能再挂在「没有 WinEvent hook」这个条件上：后台隐藏时主定时器已停，
+  // 而关掉「仅在后台显示」不产生窗口事件，只有常开的轮询能把岛叫回来。
+  && !ps.includes('winEventHook -eq [IntPtr]::Zero) { try { if ($script:hiddenPollTimer)');
 checks.hiddenStopsTimer = /if \(\$script:islandHidden\) \{ try \{ \$timer\.Stop\(\) \}/.test(ps) || ps.includes('$timer.Stop() }');
 
 checks.all = Object.values(checks).every(Boolean);

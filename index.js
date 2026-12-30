@@ -258,8 +258,7 @@ async function pidsAlive(pids) {
   return pids.filter(isPidAlive);
 }
 
-async function isRunning(options = {}) {
-  const force = options.force === true;
+async function isRunning() {
   const now = Date.now();
   if (now - runningCacheAt < 1200) return runningCacheValue;
   if (runningProbe) return runningProbe;
@@ -281,7 +280,7 @@ async function isRunning(options = {}) {
     // 兜底的全量 CIM 发现很贵（每次 spawn 一个 pwsh）。只在 pidfile 缺失/失效且上次发现已过 TTL 时才做，
     // 避免 watchdog/面板轮询在稳态下每几秒起一个 pwsh。
     const discoveryNow = Date.now();
-    if (!force && discoveryNow - lastDiscoveryAt < DISCOVERY_TTL_MS) return false;
+    if (discoveryNow - lastDiscoveryAt < DISCOVERY_TTL_MS) return false;
     lastDiscoveryAt = discoveryNow;
     const discovered = await islandPids();
     if (discovered.length) rememberPids(discovered);
@@ -467,7 +466,9 @@ async function bootstrap(gen = runtimeGeneration) {
 
 async function snapshot() {
   const settings = readSettings();
-  return { settings, running: await isRunning({ force: true }), port: PORT, script: ISLAND_SCRIPT, watchdogMs: WATCHDOG_MS };
+  // 这里不要绕过 CIM 发现 TTL：面板每 3 秒轮询一次 /state，岛停着时每次都要现起一个 pwsh
+  // 去扫进程（几百毫秒 CPU）。pidfile 里的活进程判断本来就是实时的，够用。
+  return { settings, running: await isRunning(), port: PORT, script: ISLAND_SCRIPT, watchdogMs: WATCHDOG_MS };
 }
 
 export function allowedOrigin(origin) {
@@ -579,6 +580,24 @@ function resolveService(ctx, key) {
   for (const it of cands) { if (it && typeof it === 'object') return it; }
   return null;
 }
+// 宿主里 agent 的 id 是 'session-<uuid>'，而快照和接口传的是裸 uuid：两种都得命中。
+// 只查裸 uuid 会让 agents.get() 永远 undefined —— 打断退化成「当前没有在跑的回复」，暂停退化成 no-agent。
+function findAgent(agents, sessionId) {
+  if (!agents || !sessionId) return null;
+  const ids = [sessionId, 'session-' + sessionId];
+  if (typeof agents.get === 'function') {
+    for (const id of ids) { try { const hit = agents.get(id); if (hit) return hit; } catch {} }
+  }
+  let list = [];
+  try { list = typeof agents.list === 'function' ? agents.list() : []; } catch {}
+  for (const it of Array.isArray(list) ? list : []) {
+    if (!it) continue;
+    const sid = it.session && it.session.id;
+    if (ids.includes(it.id) || ids.includes(sid)) return it;
+  }
+  return null;
+}
+
 // 打断：0.4.x 宿主走 agents 服务的 cancel()（只停当前轮，保留待处理 inbox）。
 // 旧版宿主没有 agents 服务，才退回 client.js 那套「retain → ready → session.cancel()/steer」逻辑；
 // client.js 是浏览器 CJS bundle（require('react')）、这里是 node ESM，无法共享模块而不动打包边界，
@@ -586,9 +605,9 @@ function resolveService(ctx, key) {
 async function abortSession(ctx, sessionId) {
   if (!sessionId) return { ok: false, reason: 'no-session-id' };
   const agents = resolveService(ctx, 'agents');
-  if (agents && typeof agents.get === 'function') {
+  if (agents && (typeof agents.get === 'function' || typeof agents.list === 'function')) {
     try {
-      const agent = agents.get(sessionId);
+      const agent = findAgent(agents, sessionId);
       if (!agent) return { ok: false, reason: 'no-agent' };
       if (agent.status !== 'running') return { ok: false, reason: 'not-running' };
       agent.cancel({ kind: 'user' }, { keepInbox: true });
@@ -621,6 +640,43 @@ async function abortSession(ctx, sessionId) {
     return { ok: false, reason: String(error?.message ?? error) };
   } finally {
     try { if (ref && typeof ref.release === 'function') ref.release(); } catch {}
+  }
+}
+
+// 暂停/恢复：和宿主面板同一个入口 —— commands 服务执行 /deep-ptc-task-control。
+// 以前是在 DSH 窗口里按名字找「暂停」按钮再点像素坐标，宿主根本没有这个按钮，永远点空。
+// 副作用：命令处理器自己会做 rev 校验与 kick（恢复后自动续跑一轮），这里不要重复实现。
+export async function taskControl(ctx, { sessionId, op, rev }) {
+  if (!sessionId) return { ok: false, reason: 'no-session-id' };
+  // 只读探针：给「暂停按钮为什么没生效」这类现场问题一条可测的路，不写任何状态。
+  if (op === 'probe') {
+    const agents = resolveService(ctx, 'agents');
+    const commands = resolveService(ctx, 'commands');
+    const agent = findAgent(agents, sessionId);
+    return { ok: true, op: 'probe', hasAgent: Boolean(agent), status: agent ? agent.status : undefined,
+      hasAgents: Boolean(agents), hasCommands: Boolean(commands && typeof commands.execute === 'function') };
+  }
+  if (op !== 'pause' && op !== 'resume') return { ok: false, reason: 'bad-op' };
+  if (op === 'resume' && !Number.isSafeInteger(rev)) return { ok: false, reason: 'no-rev' };
+  const agents = resolveService(ctx, 'agents');
+  const commands = resolveService(ctx, 'commands');
+  if (!agents || typeof agents.get !== 'function') return { ok: false, reason: 'no-agents-service' };
+  if (!commands || typeof commands.execute !== 'function') return { ok: false, reason: 'no-commands-service' };
+  const agent = findAgent(agents, sessionId);
+  if (!agent) return { ok: false, reason: 'no-agent', text: '这条会话没有正在运行的 agent' };
+  const request = { op, sessionId, via: 'panel' };
+  if (op === 'resume') request.rev = rev;
+  try {
+    const out = await commands.execute(agent, '/deep-ptc-task-control ' + JSON.stringify(request), [], new AbortController().signal);
+    // commands.execute() 返回 { commandId, result: { kind, text } } —— 不是处理器的返回值本身。
+    // 直接读 out.kind 会永远 undefined，于是 stale/not-paused 都被当成成功，按钮就开始说谎。
+    if (!out) return { ok: false, reason: 'no-command', text: '' };
+    const settled = out.result && typeof out.result === 'object' ? out.result : out;
+    const text = typeof settled.text === 'string' ? settled.text : '';
+    if (settled.kind === 'error') return { ok: false, reason: 'rejected', text };
+    return { ok: true, via: 'task-control', text };
+  } catch (error) {
+    return { ok: false, reason: String(error?.message ?? error) };
   }
 }
 
@@ -678,6 +734,16 @@ export function apply(ctx) {
         writeSettings({ ...readSettings(), enabled: false });
         await stopIsland();
         send(req, res, 200, await snapshot());
+        return;
+      }
+      if (req.method === 'POST' && (url.pathname === '/task-control' || url.pathname === '/api/task-control')) {
+        const body = await readBody(req);
+        const result = await taskControl(ctx, {
+          sessionId: String(body?.sessionId || ''),
+          op: String(body?.op || ''),
+          rev: Number.isSafeInteger(body?.rev) ? body.rev : undefined,
+        });
+        send(req, res, result.ok ? 200 : 202, result);
         return;
       }
       if (req.method === 'POST' && (url.pathname === '/abort' || url.pathname === '/api/abort')) {
