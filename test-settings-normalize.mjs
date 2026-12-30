@@ -30,8 +30,15 @@ try {
   api.writeSettings({ ...api.readSettings(), clickThrough: true });
   checks.persistedTrue = JSON.parse(fs.readFileSync(api.SETTINGS_FILE, 'utf8')).clickThrough === true;
   checks.readTrue = api.readSettings().clickThrough === true;
+  // 类型写错只保住当前值，不能把别的键（或自己）打回 defaults —— BUG-2 的回归点。
+  api.writeSettings({ ...api.readSettings(), transparent: false });
   api.writeSettings({ ...api.readSettings(), clickThrough: 'yes' });
-  checks.normalizedFalse = api.readSettings().clickThrough === false;
+  checks.invalidKeepsCurrent = api.readSettings().clickThrough === true;
+  checks.siblingKept = api.readSettings().transparent === false;
+  // 文件里缺的键仍然落回 defaults。
+  fs.writeFileSync(api.SETTINGS_FILE, JSON.stringify({ clickThrough: true }));
+  const partial = api.readSettings();
+  checks.partialFileDefaults = partial.clickThrough === true && partial.transparent === api.DEFAULTS.transparent;
   api.writeSettings({ ...api.readSettings(), clickThrough: false });
   checks.readFalse = api.readSettings().clickThrough === false;
   console.log(JSON.stringify({ checks, all: Object.values(checks).every(Boolean) }, null, 2));

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.5] - 2026-12-30
+
+### Fixed
+
+- 岛上的「打断」在 DSH 0.4.x 上永远不生效：`ctx.sessions` 已没有 `retain()`，`abortSession` 恒返回 `no-sessions-service`，`$BtnStop` 只能退化成「抢前台 + 按坐标盲点 DSH 停止按钮」。改为优先走 `ctx.agents`：`agents.get(sessionId)` 存在且 `status === 'running'` 时调 `cancel({ kind: 'user' }, { keepInbox: true })`（只停当前轮、保留待处理 inbox）；没有 agents 服务的旧宿主仍保留原 `retain` 路径。空 `sessionId` 现在报 `no-session-id`，空转会话报 `not-running`，岛显示「当前没有在跑的回复」而不是盲点停止按钮。
+- 设置里写错一个键的类型不再把同请求的其它键重置成 `defaults.json` 的值：`normalizeSettings(raw, base)` 改用当前保存值兜底（`writeSettings` 传 `prev`，`readSettings` 仍落 `DEFAULTS`）。实测 POST `{"transparent":"yes","completionPulse":0}` 之前会把手动保存的 `transparent:false` 顶回 `true`，现在原样保留；`test-settings-normalize.mjs` 的断言随之改为「保住当前值 + 兄弟键不动 + 文件缺键仍落默认」。
+
+### Added
+
+- `test-abort.mjs`：覆盖空 id、可取消、空转不取消、无 agent、无服务五个分支，并断言 `cancel` 收到 `{ kind: 'user' }` 与 `{ keepInbox: true }`。
+
 ## [1.5.4] - 2026-12-29
 
 ### Changed

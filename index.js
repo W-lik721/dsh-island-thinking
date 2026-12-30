@@ -182,12 +182,14 @@ function killPid(pid, signal = 'SIGTERM') {
   try { process.kill(pid, signal); } catch { /* 已退出或无权限 */ }
 }
 
-// 五个布尔开关的唯一归一化入口：缺字段或类型不对就落回 defaults.json 的值。
-function normalizeSettings(raw) {
+// 五个布尔开关的唯一归一化入口：类型不对就落回 base —— 写设置时 base 是当前已保存的值，
+// 读文件时是 defaults。写错一个键的类型不该把别的键（或同名键）重置成默认。
+function normalizeSettings(raw, base = DEFAULTS) {
   const source = raw && typeof raw === 'object' ? raw : {};
   const value = {};
   for (const key of Object.keys(DEFAULTS)) {
-    value[key] = typeof source[key] === 'boolean' ? source[key] : DEFAULTS[key];
+    const fallback = typeof base?.[key] === 'boolean' ? base[key] : DEFAULTS[key];
+    value[key] = typeof source[key] === 'boolean' ? source[key] : fallback;
   }
   return value;
 }
@@ -204,7 +206,7 @@ function writeSettings(next) {
   fs.mkdirSync(STATE_DIR, { recursive: true });
   let prev = {};
   try { const raw = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8')); if (raw && typeof raw === 'object') prev = raw; } catch {}
-  const value = { ...prev, ...normalizeSettings(next) };
+  const value = { ...prev, ...normalizeSettings(next, prev) };
   const temp = SETTINGS_FILE + '.tmp-' + process.pid + '-' + Date.now();
   fs.writeFileSync(temp, JSON.stringify(value, null, 2) + '\n', 'utf8');
   try {
@@ -567,22 +569,36 @@ function ensureExitHandler() {
   });
 }
 
-// 与 client.js 的 resolveSessions()/sendPrompt() 是同一套「候选源 → retain → ready → prompt」逻辑。
-// 但 client.js 是浏览器 CJS bundle（require('react')）、index.js 是 node ESM，无法安全共享一个模块而不动打包边界，
-// 所以刻意保留两份；改这里时请同步 client.js 的 ready 超时(4000)与文本，保持行为一致。
-function resolveSessionsFromCtx(ctx) {
+// 宿主服务的候选源解析（ctx.agents / ctx.get('agents') / ctx.reflect / ctx.root）。
+function resolveService(ctx, key) {
   const cands = [];
-  try { cands.push(ctx?.sessions); } catch {}
-  try { cands.push(typeof ctx?.get === 'function' ? ctx.get('sessions') : undefined); } catch {}
-  try { cands.push(ctx?.reflect && typeof ctx.reflect.get === 'function' ? ctx.reflect.get('sessions') : undefined); } catch {}
-  try { cands.push(ctx?.root && ctx.root.sessions); } catch {}
-  for (const it of cands) { if (it && typeof it.retain === 'function') return it; }
+  try { cands.push(ctx?.[key]); } catch {}
+  try { cands.push(typeof ctx?.get === 'function' ? ctx.get(key) : undefined); } catch {}
+  try { cands.push(ctx?.reflect && typeof ctx.reflect.get === 'function' ? ctx.reflect.get(key) : undefined); } catch {}
+  try { cands.push(ctx?.root && ctx.root[key]); } catch {}
+  for (const it of cands) { if (it && typeof it === 'object') return it; }
   return null;
 }
+// 打断：0.4.x 宿主走 agents 服务的 cancel()（只停当前轮，保留待处理 inbox）。
+// 旧版宿主没有 agents 服务，才退回 client.js 那套「retain → ready → session.cancel()/steer」逻辑；
+// client.js 是浏览器 CJS bundle（require('react')）、这里是 node ESM，无法共享模块而不动打包边界，
+// 所以那套保留一份副本 —— 改它时请同步 client.js 的 ready 超时(4000)与文本。
 async function abortSession(ctx, sessionId) {
-  const sessions = resolveSessionsFromCtx(ctx);
-  if (!sessions) return { ok: false, reason: 'no-sessions-service' };
   if (!sessionId) return { ok: false, reason: 'no-session-id' };
+  const agents = resolveService(ctx, 'agents');
+  if (agents && typeof agents.get === 'function') {
+    try {
+      const agent = agents.get(sessionId);
+      if (!agent) return { ok: false, reason: 'no-agent' };
+      if (agent.status !== 'running') return { ok: false, reason: 'not-running' };
+      agent.cancel({ kind: 'user' }, { keepInbox: true });
+      return { ok: true, via: 'agent-cancel' };
+    } catch (error) {
+      return { ok: false, reason: String(error?.message ?? error) };
+    }
+  }
+  const sessions = resolveService(ctx, 'sessions');
+  if (!sessions || typeof sessions.retain !== 'function') return { ok: false, reason: 'no-sessions-service' };
   let ref = null;
   try {
     ref = sessions.retain(sessionId, { source: 'island-abort' });

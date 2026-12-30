@@ -696,10 +696,12 @@ function Invoke-IslandAbort {
       $sid = if ($s) { [string]$s.sessionId } else { '' }
       $body = @{ sessionId = $sid } | ConvertTo-Json -Compress
       $resp = Invoke-RestMethod -Uri ("http://127.0.0.1:$port/abort") -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 5
-      if ($resp -and $resp.ok) { return $true }
+      if ($resp -and $resp.ok) { return 'ok' }
+      # 没有在跑的轮次：不算失败，也不该退化成抢前台点停止按钮。
+      if ($resp -and $resp.reason -eq 'not-running') { return 'idle' }
     }
   } catch { Write-IslandDebug ('abort api: ' + $_.Exception.Message) }
-  return $false
+  return 'fallback'
 }
 
 function Set-IslandStatus([string]$text, [int]$holdMs = 1600) {
@@ -1721,8 +1723,11 @@ $BtnPause.Add_Click({
 
 $BtnStop.Add_Click({
   try {
-    if (Invoke-IslandAbort) { Set-IslandStatus '已打断（自控）'; Schedule-IslandRefresh 700 }
-    else { Set-IslandStatus (Stop-DshGeneration); Schedule-IslandRefresh 700 }
+    $abort = Invoke-IslandAbort
+    if ($abort -eq 'ok') { Set-IslandStatus '已打断（自控）' }
+    elseif ($abort -eq 'idle') { Set-IslandStatus '当前没有在跑的回复' }
+    else { Set-IslandStatus (Stop-DshGeneration) }
+    Schedule-IslandRefresh 700
   } catch { Set-IslandStatus ('打断失败: ' + $_.Exception.Message) }
   try { Collapse-Island } catch { }
 })
