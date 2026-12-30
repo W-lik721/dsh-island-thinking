@@ -9,6 +9,11 @@ const stopEnd = code.indexOf('\nfunction ', stopStart + 10);
 const stopBlock = stopStart >= 0 && stopEnd > stopStart ? code.slice(stopStart, stopEnd) : '';
 const stopGuard = stopBlock.indexOf('Test-DshStopPoint');
 const stopClick = stopBlock.indexOf('[W32]::Click');
+const unhideStart = code.indexOf('function Set-IslandManualHidden');
+const unhideEnd = code.indexOf('\nfunction ', unhideStart + 10);
+const unhideBlock = unhideStart >= 0 && unhideEnd > unhideStart ? code.slice(unhideStart, unhideEnd) : '';
+const expandStart = code.indexOf("Add-IslandMenuItem") >= 0 ? code.indexOf("$miTrayExpand.Add_Click") : -1;
+const expandBlock = expandStart >= 0 ? code.slice(expandStart, code.indexOf('} catch { } })', expandStart)) : '';
 const checks = {
   stopPointCheckExists: code.includes('function Test-DshStopPoint'),
   oldPauseProbeGone: !code.includes('Test-DshPaused') && !code.includes('pausedProbe'),
@@ -45,6 +50,17 @@ const checks = {
   trayHiddenState: code.includes("'#8E8E93'") && code.includes("'#EDEDF0'") && code.includes("'（已隐藏）'"),
   // NotifyIcon.Text 上限 63 字符，超长抛 ArgumentException 会让整块更新静默失败。
   trayTooltipClamped: code.includes('$nextTip.Length -gt 63'),
+  // 全屏期间点过「隐藏」时 islandHidden 仍是 false，窗口却已被移到屏幕外；
+  // 解除隐藏必须无条件 Show 并清掉全屏标志，否则岛再也回不来。
+  unhideRestoresOffscreenWindow: unhideBlock.includes('$script:fullscreenHidden = $false')
+    && unhideBlock.includes('$script:islandHidden = $false')
+    && unhideBlock.includes('Show-IslandWindow')
+    && !unhideBlock.includes('if ($script:islandHidden) { $script:islandHidden = $false; Show-IslandWindow }'),
+  // 计划进度模块（标题/百分比/进度条/计划清单）已整体移除，别偷偷回来。
+  trayExpandRestoresOffscreenWindow: expandBlock.includes('$script:islandHidden = $false')
+    && expandBlock.includes('Show-IslandWindow')
+    && !expandBlock.includes('if ($script:islandHidden) { $script:islandHidden = $false; Show-IslandWindow }'),
+  planProgressRemoved: !code.includes('ProgressText') && !code.includes('PlanList') && !code.includes('Add-PlanRow'),
 };
 checks.all = Object.values(checks).every(Boolean);
 console.log(JSON.stringify(checks, null, 2));

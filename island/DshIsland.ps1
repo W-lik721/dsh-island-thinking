@@ -366,7 +366,7 @@ function Update-SnapshotSessionFields($snap, $selected, $path) {
 function New-IslandEmptySnapshot([string]$sessionId) {
   return [pscustomobject]@{
     color = '#64D2FF'; state = '读取中'; narr = '读取中'; pct = ''; task = ''; ratio = 0.0
-    paused = $false; idle = $true; hasTask = $false; total = 0; done = 0; items = @(); current = ''; turnWork = $false
+    paused = $false; idle = $true; hasTask = $false; total = 0; done = 0; current = ''; turnWork = $false
     sessionTitle = ''; contextPct = 0; contextText = ''; stepNow = 0; modelShort = ''
     sessionId = $sessionId; sessionCount = 0; activeCount = 0; sessionPinned = $false; sessionList = @()
     turnStartedAt = 0
@@ -399,7 +399,7 @@ function Get-Snapshot {
   $script:lastTicks = $ticks
   $snap = [pscustomobject]@{
     color = '#64D2FF'; state = '空闲'; narr = '空闲'; pct = ''; task = ''; ratio = 0.0
-    paused = $false; idle = $true; hasTask = $false; total = 0; done = 0; items = @(); current = ''; turnWork = $false
+    paused = $false; idle = $true; hasTask = $false; total = 0; done = 0; current = ''; turnWork = $false
     sessionTitle = ''; contextPct = 0; contextText = ''; stepNow = 0; modelShort = ''
     sessionId = ''; sessionCount = 0; activeCount = 0; sessionPinned = $false; sessionList = @()
     turnStartedAt = 0
@@ -465,7 +465,6 @@ function Get-Snapshot {
           $list += [pscustomobject]@{ id = [string]$it.id; text = [string]$it.text; done = $isDone }
         }
         if (-not $current -and $list.Count -gt 0) { $current = [string]$list[$list.Count - 1].text }
-        $snap.items = $list
         $snap.total = $items.Count
         $snap.done = $done
         $snap.current = $current
@@ -866,18 +865,6 @@ $xaml = @'
      <StackPanel x:Name='ActivePanel' Visibility='Collapsed'>
       <TextBlock x:Name='SessionTitle' Text='当前会话' FontSize='15' FontWeight='SemiBold' Foreground='#F5F5F7' TextWrapping='Wrap' MaxHeight='42'/>
       <TextBlock x:Name='CurrentStep' Text='' FontSize='11.5' Foreground='#AEAEB2' TextWrapping='Wrap' Margin='0,4,0,0' MaxHeight='36'/>
-      <Grid Margin='0,12,0,0'>
-       <Grid.ColumnDefinitions>
-        <ColumnDefinition Width='*'/>
-        <ColumnDefinition Width='Auto'/>
-       </Grid.ColumnDefinitions>
-       <TextBlock Text='计划进度' FontSize='10' Foreground='#636366' VerticalAlignment='Center'/>
-       <TextBlock x:Name='ProgressText' Grid.Column='1' Text='0/0' FontSize='10.5' FontWeight='SemiBold' Foreground='#7FB8FF' VerticalAlignment='Center'/>
-      </Grid>
-      <Border x:Name='BarBg' Height='5' Background='#26FFFFFF' CornerRadius='2.5' Margin='0,6,0,0'>
-       <Border x:Name='BarFg' HorizontalAlignment='Left' Width='0' Height='5' Background='#0A84FF' CornerRadius='2.5'/>
-      </Border>
-      <StackPanel x:Name='PlanList' Margin='0,8,0,0'/>
       <TextBlock Text='最近动态' FontSize='10' Foreground='#636366' Margin='0,12,0,3'/>
       <StackPanel x:Name='RecentLines'/>
       <Grid Margin='0,13,0,0'>
@@ -943,10 +930,6 @@ $IdleTokens = $win.FindName('IdleTokens')
 $IdleTime = $win.FindName('IdleTime')
 $SessionTitle = $win.FindName('SessionTitle')
 $CurrentStep = $win.FindName('CurrentStep')
-$ProgressText = $win.FindName('ProgressText')
-$BarBg = $win.FindName('BarBg')
-$BarFg = $win.FindName('BarFg')
-$PlanList = $win.FindName('PlanList')
 $RecentLines = $win.FindName('RecentLines')
 $ContextText = $win.FindName('ContextText')
 $ContextLabel = $win.FindName('ContextLabel')
@@ -1335,33 +1318,6 @@ function Add-RecentLineRow($panel, $line) {
   [void]$panel.Children.Add($sp)
 }
 
-function Add-PlanRow($panel, $item, $currentText) {
-  $sp = New-Object System.Windows.Controls.StackPanel
-  $sp.Orientation = 'Horizontal'
-  $sp.Margin = '0,2,0,0'
-  $g = New-Object System.Windows.Controls.TextBlock
-  $g.Width = 16; $g.FontSize = 10.5; $g.VerticalAlignment = 'Top'
-  $t = New-Object System.Windows.Controls.TextBlock
-  $t.Text = [string]$item.text
-  $t.FontSize = 11.2
-  $t.TextWrapping = 'NoWrap'
-  $t.TextTrimming = 'CharacterEllipsis'
-  $t.MaxWidth = 306
-  if ($item.done) {
-    $g.Text = '✓'; $g.Foreground = (Get-Brush '#30D158')
-    $t.Foreground = (Get-Brush (Get-IslandTextColor 'faint'))
-  } elseif ($item.text -eq $currentText) {
-    $g.Text = '●'; $g.Foreground = (Get-Brush '#0A84FF')
-    $t.Foreground = (Get-Brush (Get-IslandTextColor 'primary'))
-    $t.FontWeight = 'SemiBold'
-  } else {
-    $g.Text = '○'; $g.Foreground = (Get-Brush '#5A5A60')
-    $t.Foreground = (Get-Brush (Get-IslandTextColor 'muted'))
-  }
-  [void]$sp.Children.Add($g); [void]$sp.Children.Add($t)
-  [void]$panel.Children.Add($sp)
-}
-
 function Add-SessionRow($panel, $sess) {
   $btn = New-Object System.Windows.Controls.Button
   try { $btn.Style = $win.FindResource('PillBtn') } catch { }
@@ -1486,7 +1442,12 @@ function Set-IslandManualHidden([bool]$on) {
   $script:manualHidden = $on
   if ($on) { Update-BackgroundVisibility $false; try { Update-IslandTray $script:trayColor '' $true } catch { }; return }
   $script:previewUntil = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 5000
-  if ($script:islandHidden) { $script:islandHidden = $false; Show-IslandWindow }
+  # 全屏隐藏与手动隐藏是两套状态：全屏期间点过「隐藏」时 islandHidden 仍是 false，
+  # 窗口却已被 Hide-IslandWindow 移到屏幕外；只按 islandHidden 判断就会「显示」不回来。
+  # 因此这里清掉全屏标志并一律 Show（Show-IslandWindow 内部只在 hiddenLeft 非空时复位位置）。
+  $script:fullscreenHidden = $false
+  $script:islandHidden = $false
+  Show-IslandWindow
   try { if ($env:DSH_ISLAND_NO_TIMER -ne '1') { $timer.Start() } } catch { }
   try { Update-IslandTray $script:trayColor '' $false } catch { }
   try { Update-Island } catch { }
@@ -1622,14 +1583,12 @@ function Update-Island {
   $uiColor = Get-IslandStateColor $uiColor
   if ($contextColor) { $contextColor = Get-IslandStateColor $contextColor }
   Update-IslandTray $uiColorRaw $header ([bool]$script:manualHidden)
-  $itemsSig = ''
-  foreach ($it in @($s.items)) { $itemsSig += ($it.id + ':' + [int]$it.done + ';') }
   $linesSig = ''
   foreach ($l in @($s.recentLines)) { $linesSig += ([string]$l.text + ';') }
   $sessionsSig = ''
   foreach ($ss in @($s.sessionList)) { $sessionsSig += ($ss.id + ':' + [int]$ss.active + ':' + [int]$ss.paused + ':' + [int]$ss.selected + ':' + $ss.title + ';') }
   $sessionsSig += ('|' + $s.sessionCount + '|' + $s.activeCount + '|' + [int]$s.sessionPinned)
-  $listSig = ($itemsSig + '|' + $linesSig + '|' + $s.current + '|' + $hasTask + '|' + $sessionsSig)
+  $listSig = ($linesSig + '|' + $s.current + '|' + $hasTask + '|' + $sessionsSig)
   $badge = ''
   if ([int]$s.activeCount -gt 1) { $badge = '+' + ([int]$s.activeCount - 1) }
   $compactSig = ($primary + '|' + $uiColor + '|' + $header + '|' + $paused + '|' + $hasTask + '|' + $s.ratio + '|' + $s.task + '|' + $badge + '|' + $contextColor + '|' + [int]$showCompletion)
@@ -1691,13 +1650,7 @@ function Update-Island {
     $IdleTime.Text = Format-Wall ([double]$s.today.wallMs)
     $SessionTitle.Text = $(if ($s.sessionTitle) { $s.sessionTitle } else { '当前会话' })
     $CurrentStep.Text = $(if ($s.current) { '下一步 · ' + $s.current } else { $s.narr })
-    # 没有进行中的计划时不显示「0/0 ·」这种空进度（已关闭/无任务卡时会走到这里）。
-    $ProgressText.Text = $(if ($s.total -gt 0) { '' + $s.done + '/' + $s.total + ' · ' + $s.pct } else { '—' })
-    $BarBg.Visibility = $(if ($hasTask) { 'Visible' } else { 'Collapsed' })
-    $BarFg.Width = [double](344 * [double]$s.ratio)
     if ($rebuildLists) {
-      $PlanList.Children.Clear()
-      foreach ($it in @($s.items)) { Add-PlanRow $PlanList $it $s.current }
       $RecentLines.Children.Clear()
       foreach ($l in @($s.recentLines)) { Add-RecentLineRow $RecentLines $l }
       $SessionList.Children.Clear()
@@ -1910,7 +1863,10 @@ if (-not $Smoke -and -not $UiSmoke -and -not $ClickThroughSmoke -and -not $Click
       if ($script:pinned) { Collapse-Island } else {
         $script:manualHidden = $false
         $script:previewUntil = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 5000
-        if ($script:islandHidden) { $script:islandHidden = $false; Show-IslandWindow }
+        # 与 Set-IslandManualHidden 同理：全屏隐藏时窗口在屏幕外但 islandHidden 仍为 false。
+        $script:fullscreenHidden = $false
+        $script:islandHidden = $false
+        Show-IslandWindow
         $script:pinned = $true; $BtnCollapse.Visibility = 'Visible'
         Set-ExpandVisibility $true; $CompactRow.Visibility = 'Collapsed'
         $script:lastExpandRenderedSig = ''
@@ -2239,14 +2195,10 @@ function Apply-IslandTheme {
     Apply-IslandSkin ([bool]$script:islandSettings.transparent)
     if ($light) {
       Set-Brush $Root 'BorderBrush' '#26000000'
-      Set-Brush $BarBg 'Background' '#1A000000'
-      Set-Brush $BarFg 'Background' (Get-IslandStateColor '#0A84FF')
       Set-Brush $RingTrack 'Stroke' '#24000000'
       if ($SessionBadge) { Set-Brush $SessionBadge 'Background' '#14000000' }
     } else {
       Set-Brush $Root 'BorderBrush' '#3AFFFFFF'
-      Set-Brush $BarBg 'Background' '#26FFFFFF'
-      Set-Brush $BarFg 'Background' '#0A84FF'
       Set-Brush $RingTrack 'Stroke' '#2AFFFFFF'
       if ($SessionBadge) { Set-Brush $SessionBadge 'Background' '#1FFFFFFF' }
     }
@@ -2254,7 +2206,6 @@ function Apply-IslandTheme {
     foreach ($el in @($SecondaryText, $IdleDate)) { Set-Brush $el 'Foreground' (Get-IslandTextColor 'secondary') }
     foreach ($el in @($ContextLabel, $HeaderRight, $InfoText)) { Set-Brush $el 'Foreground' (Get-IslandTextColor 'faint') }
     foreach ($el in @($CurrentStep, $SessionBadgeText)) { Set-Brush $el 'Foreground' (Get-IslandTextColor 'muted') }
-    Set-Brush $ProgressText 'Foreground' (Get-IslandTextColor 'accent')
     # 动作按钮：深色下是浅亮字，浅色下必须换深字浅底，否则黄/红/蓝字压在浅灰上基本看不见。
     $c = Get-IslandActionColors 'stop'
     Set-Brush $BtnStop 'Foreground' $c[0]; Set-Brush $BtnStop 'Background' $c[1]

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.9] - 2026-12-30
+
+### Changed
+
+- 展开面板去掉「计划进度」整块：标题 + `0/0 · 0%` 百分比、5px 进度条、单行计划清单（✓/●/○）全部删除，`Add-PlanRow` 函数与相关画笔、FindName 一起清掉。任务进度仍在状态头 `任务 n/m` 和紧凑态进度环上，展开面板依次是 状态头 → 会话标题 → 下一步 → 最近动态 → 上下文/本轮步数/模型 → 按钮，少一层重复信息。
+- snapshot 里只喂计划清单的 `items` 字段随之删除（`total/done/pct/ratio/current/task` 保留，仍供状态头和进度环使用）。
+
+### Fixed
+
+- 全屏看视频时点托盘「隐藏灵动岛」再点「显示灵动岛」，岛再也回不来：全屏隐藏只把窗口移到屏幕外、并不置 `islandHidden`，解除隐藏时又只认 `islandHidden`，于是两套状态各自为政。现在解除隐藏、以及托盘菜单「展开/收起」都会清掉 `fullscreenHidden` 并无条件 `Show-IslandWindow`（该函数仅在 `hiddenLeft` 非空时复位坐标，空调用无副作用）。测试断言 `unhideRestoresOffscreenWindow` / `trayExpandRestoresOffscreenWindow`。
+
 ## [1.5.8] - 2026-12-30
 
 ### Changed
