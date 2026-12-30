@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.8] - 2026-12-30
+
+### Changed
+
+- 托盘图标换成 DeepSeek 造型：状态色圆角方块 + 白色官方鲸鱼。鲸鱼取自 `island/deepseek.svg` 的 path，用 WPF `Geometry.Parse` 解析后按目标尺寸缩放绘制（源路径任意分辨率都能重绘，不靠位图缩小），任务栏上一眼是「DeepSeek 那只鲸鱼」；方块颜色继续带状态（空闲/思考/工具），不再是抽象圆点。
+- 按系统真实 DPI 出物理像素尺寸的图标，4 倍超采样后再高质量缩小。以前写死 16px，被系统拉伸到 28px（本机 175% 缩放）发虚。注意宿主 pwsh 是 DPI 不感知进程，`SystemInformation.SmallIconSize` 和 `GetDpiForMonitor` 都只回 96dpi 下的 16，所以尺寸取自 `HKCU\Control Panel\Desktop\WindowMetrics\AppliedDPI`（96/120/144/168/192 → 16/20/24/28/32px）。
+- 手动隐藏灵动岛后托盘图标同造型转灰（`#8E8E93` 底 + `#EDEDF0` 鲸鱼），tooltip 前缀变 `灵动岛（已隐藏）· …`，藏起来之后还知道它只是藏了。
+
+### Fixed
+
+- 托盘 tooltip 直接拼 `'灵动岛 · ' + header`，一旦超过 `NotifyIcon.Text` 的 63 字符上限就抛 `ArgumentException`，让整块更新静默失败（图标和提示都停在旧值）。现在先截断到 62 字符再加省略号。
+- 鲸鱼在方块里的占比按尺寸自适应：24px 及以上 0.74，16/20px 提到 0.86，否则小图标缩完只剩一坨白点，认不出是鲸鱼。
+- `$script:trayLogoPath` 用 `Join-Path $PSScriptRoot` 包在 try 里：脚本目录取不到时给空串、几何解析失败就退化成纯色方块，不能让 `$ErrorActionPreference = "Stop"` 把整个岛启动打断（和 1.5.6 的 APPDATA 崩溃同类）。
+
 ## [1.5.7] - 2026-12-30
 
 ### Changed

@@ -32,6 +32,19 @@ const checks = {
   // 右键菜单要能看出鼠标穿透的当前状态。
   clickThroughMenuChecked: code.includes('$miPen.IsCheckable = $true'),
   menuHideToggle: code.includes("Add-IslandMenuItem '隐藏灵动岛'"),
+  // 托盘图标按系统小图标尺寸出图、4 倍超采样再缩，150%/200% 缩放下才不会糊成一团。
+  // 断言只看关键标识，不写含反斜杠的注册表路径——否则字符串转义会把两边一起吞掉，测试假绿。
+  trayIconDpiSized: code.includes('AppliedDPI') && code.includes('WindowMetrics')
+    && code.includes('[System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic'),
+  // 造型是官方 DeepSeek 鲸鱼：鲸鱼走 island/deepseek.svg 的 path，解析成 WPF Geometry 后缓存。
+  trayIconWhaleLogo: code.includes("'deepseek.svg'") && code.includes('[Windows.Media.Geometry]::Parse')
+    && code.includes('$script:trayLogoGeo'),
+  // 16px 下 0.74 的鲸鱼缩完只剩一坨白点，小尺寸要放大占比。
+  trayIconWhaleScale: code.includes('$frac = if ($size -ge 24) { 0.74 } else { 0.86 }'),
+  // 手动隐藏后托盘要变灰并在 tooltip 写明，否则关掉之后没人知道岛只是藏起来了。
+  trayHiddenState: code.includes("'#8E8E93'") && code.includes("'#EDEDF0'") && code.includes("'（已隐藏）'"),
+  // NotifyIcon.Text 上限 63 字符，超长抛 ArgumentException 会让整块更新静默失败。
+  trayTooltipClamped: code.includes('$nextTip.Length -gt 63'),
 };
 checks.all = Object.values(checks).every(Boolean);
 console.log(JSON.stringify(checks, null, 2));

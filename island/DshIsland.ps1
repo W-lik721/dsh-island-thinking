@@ -1006,27 +1006,101 @@ $script:tray = $null
 $script:trayMenu = $null
 $script:trayIconHandle = [IntPtr]::Zero
 $script:trayColor = ''
-function New-IslandTrayIcon([string]$hex) {
-  $bmp = New-Object System.Drawing.Bitmap 16, 16
-  $g = [System.Drawing.Graphics]::FromImage($bmp)
+$script:traySize = 0
+$script:trayHidden = $false
+$script:trayHeader = ''
+$script:trayTip = ''
+function Get-IslandTrayIconSize {
+  # 托盘图标必须按「物理像素」出图：任务栏按系统 DPI 取图标（本机 175% → 28px），给 16px 会被放大发虚。
+  # 宿主 pwsh 是 DPI 不感知进程，SmallIconSize 和 GetDpiForMonitor 都只回 96dpi 下的 16，
+  # 所以直接读注册表里的系统 DPI（AppliedDPI：96=100%、120=125%、144=150%、168=175%、192=200%）。
+  $dpi = 96
   try {
-    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
-    $g.Clear([System.Drawing.Color]::Transparent)
-    $brush = New-Object System.Drawing.SolidBrush ([System.Drawing.ColorTranslator]::FromHtml($hex))
-    $g.FillEllipse($brush, 1, 1, 14, 14)
-    $brush.Dispose()
-  } finally { $g.Dispose() }
+    $applied = Get-ItemProperty -Path 'HKCU:\Control Panel\Desktop\WindowMetrics' -Name AppliedDPI -ErrorAction Stop
+    if ($applied.AppliedDPI) { $dpi = [int]$applied.AppliedDPI }
+  } catch { }
+  if ($dpi -lt 96) { $dpi = 96 }
+  $size = [int][Math]::Round(16 * ($dpi / 96.0))
+  if ($size -lt 16) { $size = 16 }
+  if ($size -gt 64) { $size = 64 }
+  return $size
+}
+# 取不到脚本目录时给空串：几何解析失败只是没有鲸鱼，不能让 $ErrorActionPreference='Stop' 把启动打断。
+$script:trayLogoPath = try { Join-Path $PSScriptRoot 'deepseek.svg' } catch { '' }
+$script:trayLogoGeo = $null
+function Get-IslandTrayLogoGeometry {
+  # 造型用官方 DeepSeek 鲸鱼（本目录 deepseek.svg 里那条 path），解析成 WPF Geometry 后缓存复用。
+  if ($null -ne $script:trayLogoGeo) { return $script:trayLogoGeo }
+  try {
+    $svg = Get-Content -Raw -LiteralPath $script:trayLogoPath -ErrorAction Stop
+    $m = [regex]::Match($svg, '\sd="([^"]{20,})"')
+    if (-not $m.Success) { return $null }
+    $geo = [Windows.Media.Geometry]::Parse($m.Groups[1].Value)
+    if ($geo.IsFrozen) { $geo = $geo.Clone() }
+    $script:trayLogoGeo = $geo
+  } catch { Write-IslandDebug ('trayLogo: ' + $_.Exception.Message) }
+  return $script:trayLogoGeo
+}
+function New-IslandTrayIcon([string]$hex, [int]$size, [bool]$hidden) {
+  # 造型 = 状态色圆角方块 + 白色 DeepSeek 鲸鱼：一眼是「DeepSeek 那只鲸鱼」，颜色仍然带状态。
+  # 4 倍超采样渲染后按 HighQualityBicubic 缩到目标物理像素，175% 缩放下边缘不发毛。
+  $ss = 4
+  $w = [single]($size * $ss)
+  $col = if ($hidden) { '#8E8E93' } else { $hex }
+  $logoHex = if ($hidden) { '#EDEDF0' } else { '#FFFFFF' }
+  $geo = Get-IslandTrayLogoGeometry
+  $dv = New-Object Windows.Media.DrawingVisual
+  $dc = $dv.RenderOpen()
+  try {
+    $bg = New-Object Windows.Media.SolidColorBrush ([Windows.Media.ColorConverter]::ConvertFromString($col))
+    $rg = New-Object Windows.Media.RectangleGeometry ([Windows.Rect]::new(0, 0, $w, $w)), ($w * 0.22), ($w * 0.22)
+    $dc.DrawGeometry($bg, $null, $rg)
+    if ($null -ne $geo) {
+      $b = $geo.Bounds
+      # 小尺寸下鲸鱼占比放大一点：16px 按 0.74 缩完只剩一坨白点，认不出。
+      $frac = if ($size -ge 24) { 0.74 } else { 0.86 }
+      $scale = ($w * $frac) / $b.Width
+      $t = $geo.Clone()
+      $tg = New-Object Windows.Media.TransformGroup
+      $tg.Children.Add((New-Object Windows.Media.ScaleTransform $scale, $scale))
+      $tg.Children.Add((New-Object Windows.Media.TranslateTransform (($w - $b.Width * $scale) / 2 - $b.X * $scale), (($w - $b.Height * $scale) / 2 - $b.Y * $scale)))
+      $t.Transform = $tg
+      $lb = New-Object Windows.Media.SolidColorBrush ([Windows.Media.ColorConverter]::ConvertFromString($logoHex))
+      $dc.DrawGeometry($lb, $null, $t)
+    }
+  } finally { $dc.Close() }
+  $rtb = New-Object Windows.Media.Imaging.RenderTargetBitmap ($size * $ss), ($size * $ss), 96, 96, ([Windows.Media.PixelFormats]::Pbgra32)
+  $rtb.Render($dv)
+  $ms = New-Object System.IO.MemoryStream
+  $enc = New-Object Windows.Media.Imaging.PngBitmapEncoder
+  $enc.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($rtb))
+  $enc.Save($ms)
+  $ms.Position = 0
+  $big = New-Object System.Drawing.Bitmap $ms
+  $ms.Dispose()
+  $bmp = New-Object System.Drawing.Bitmap $size, $size
+  $g2 = [System.Drawing.Graphics]::FromImage($bmp)
+  try {
+    $g2.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $g2.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+    $g2.Clear([System.Drawing.Color]::Transparent)
+    $g2.DrawImage($big, (New-Object System.Drawing.Rectangle 0, 0, $size, $size))
+  } finally { $g2.Dispose(); $big.Dispose() }
   $h = $bmp.GetHicon()
   $icon = [System.Drawing.Icon]::FromHandle($h)
   $bmp.Dispose()
   return @{ Icon = $icon; Handle = $h }
 }
-function Update-IslandTray([string]$color, [string]$tip) {
+function Update-IslandTray([string]$color, [string]$tip, [bool]$hidden) {
   if (-not $script:tray) { return }
   try {
-    if ($color -and $color -ne $script:trayColor) {
+    if ($tip) { $script:trayHeader = $tip }
+    $size = Get-IslandTrayIconSize
+    if ($color -and ($color -ne $script:trayColor -or $size -ne $script:traySize -or $hidden -ne $script:trayHidden)) {
       $script:trayColor = $color
-      $newIcon = New-IslandTrayIcon $color
+      $script:traySize = $size
+      $script:trayHidden = $hidden
+      $newIcon = New-IslandTrayIcon $color $size $hidden
       $oldIcon = $script:tray.Icon
       $oldHandle = $script:trayIconHandle
       $script:tray.Icon = $newIcon.Icon
@@ -1034,10 +1108,10 @@ function Update-IslandTray([string]$color, [string]$tip) {
       if ($oldIcon) { try { $oldIcon.Dispose() } catch { } }
       if ($oldHandle -ne [IntPtr]::Zero) { try { [void][W32]::DestroyIcon($oldHandle) } catch { } }
     }
-    if ($tip) {
-      $nextTip = '灵动岛 · ' + $tip
-      if ($nextTip -ne $script:trayTip) { $script:trayTip = $nextTip; $script:tray.Text = $nextTip }
-    }
+    # NotifyIcon.Text 上限 63 字符，超了会抛 ArgumentException 让整块静默失败 → 先截断。
+    $nextTip = '灵动岛' + $(if ($hidden) { '（已隐藏）' } else { '' }) + $(if ($script:trayHeader) { ' · ' + $script:trayHeader } else { '' })
+    if ($nextTip.Length -gt 63) { $nextTip = $nextTip.Substring(0, 62) + [char]0x2026 }
+    if ($nextTip -ne $script:trayTip) { $script:trayTip = $nextTip; $script:tray.Text = $nextTip }
   } catch { }
 }
 
@@ -1410,10 +1484,11 @@ function Update-BackgroundVisibility([bool]$previewNow) {
 }
 function Set-IslandManualHidden([bool]$on) {
   $script:manualHidden = $on
-  if ($on) { Update-BackgroundVisibility $false; return }
+  if ($on) { Update-BackgroundVisibility $false; try { Update-IslandTray $script:trayColor '' $true } catch { }; return }
   $script:previewUntil = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 5000
   if ($script:islandHidden) { $script:islandHidden = $false; Show-IslandWindow }
   try { if ($env:DSH_ISLAND_NO_TIMER -ne '1') { $timer.Start() } } catch { }
+  try { Update-IslandTray $script:trayColor '' $false } catch { }
   try { Update-Island } catch { }
 }
 
@@ -1546,7 +1621,7 @@ function Update-Island {
   $uiColorRaw = $uiColor
   $uiColor = Get-IslandStateColor $uiColor
   if ($contextColor) { $contextColor = Get-IslandStateColor $contextColor }
-  Update-IslandTray $uiColorRaw $header
+  Update-IslandTray $uiColorRaw $header ([bool]$script:manualHidden)
   $itemsSig = ''
   foreach ($it in @($s.items)) { $itemsSig += ($it.id + ':' + [int]$it.done + ';') }
   $linesSig = ''
@@ -1864,10 +1939,12 @@ if (-not $Smoke -and -not $UiSmoke -and -not $ClickThroughSmoke -and -not $Click
     $script:tray = New-Object System.Windows.Forms.NotifyIcon
     $script:tray.ContextMenuStrip = $script:trayMenu
     $script:tray.Text = '灵动岛'
-    $t0 = New-IslandTrayIcon '#64D2FF'
+    $traySize0 = Get-IslandTrayIconSize
+    $t0 = New-IslandTrayIcon '#64D2FF' $traySize0 $false
     $script:tray.Icon = $t0.Icon
     $script:trayIconHandle = $t0.Handle
     $script:trayColor = '#64D2FF'
+    $script:traySize = $traySize0
     $script:tray.Visible = $true
     $script:tray.Add_MouseClick({ param($s, $e) try { if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) { Set-IslandManualHidden (-not $script:manualHidden) } } catch { } })
   } catch { Write-IslandDebug ('tray: ' + $_.Exception.Message) }
