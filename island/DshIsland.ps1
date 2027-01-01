@@ -397,6 +397,7 @@ $script:lastExpandRenderedSig = ''
 $script:lastListSig = ''
 $script:lastWaitSig = ''
 $script:waitSel = @{}
+$script:waitPick = ''
 
 function Find-NewestCache {
   return [W32]::FindNewestJson($CacheDir)
@@ -1531,7 +1532,7 @@ function Add-SessionRow($panel, $sess) {
 }
 
 function Get-IslandWaitSignature($s) {
-  $sig = ''
+  $sig = 'pick:' + $script:waitPick + ';'
   foreach ($c in @($s.waitingCards)) { $sig += ([string]$c.id + '#' + [string]$c.rev + ':' + [string]$c.kind + ':' + [string]$c.phase + ';') }
   return $sig
 }
@@ -1542,6 +1543,32 @@ function Get-IslandShortText([string]$t) {
   if ($i -ge 0) { $t = $t.Substring($i + 3) }
   if ($t.Length -gt 28) { $t = $t.Substring(0, 28) + '…' }
   return $t
+}
+function Add-IslandCardRows($card) {
+  # task-adjust / sleep-confirm 的正文就是 rows：不渲染出来，按钮就成了盲确认。
+  $rows = @($card.rows)
+  if ($rows.Count -eq 0) { return }
+  # 真实投影里 task-adjust 用的是 add / edit / drop（见宿主 task-bodies.mjs）；update / remove 是旧数据兼容。
+  $opText = @{ add = '增加'; edit = '修改'; update = '修改'; drop = '删除'; remove = '删除'; move = '移动' }
+  foreach ($r in $rows) {
+    $head = [string]$r.label
+    if ($r.op) {
+      $opLabel = [string]$opText[[string]$r.op]
+      if (-not $opLabel) { $opLabel = [string]$r.op }
+      $head = $opLabel + $(if ($r.section) { ' · ' + [string]$r.section } else { '' })
+    }
+    $body = $(if ($r.value) { [string]$r.value } else { [string]$r.after })
+    # drop 行只有 key，没有正文；拿 key 当标识，否则整行只剩「删除」两个字。
+    if (-not $body -and $r.key) { $body = [string]$r.key }
+    if ($head) { $head = $head + $(if ($body) { '：' } else { '' }) }
+    $tb = New-Object System.Windows.Controls.TextBlock
+    $tb.Text = $head + $body
+    $tb.FontSize = 10
+    $tb.Foreground = (Get-Brush (Get-IslandTextColor 'secondary'))
+    $tb.TextWrapping = 'Wrap'
+    $tb.Margin = '0,0,0,3'
+    [void]$WaitBody.Children.Add($tb)
+  }
 }
 
 function Invoke-IslandCardAction($card, [string]$action, $answers, [string]$key) {
@@ -1596,7 +1623,9 @@ function Submit-IslandWaitAnswer($card) {
 }
 
 function Invoke-IslandWaitClick($tag) {
-  if (-not $tag -or -not $tag.card) { return }
+  if (-not $tag) { return }
+  if ([string]$tag.mode -eq 'pick') { $script:waitPick = [string]$tag.value; $script:lastWaitSig = ''; try { Update-Island } catch { }; return }
+  if (-not $tag.card) { return }
   $card = $tag.card
   switch ([string]$tag.mode) {
     'option' {
@@ -1654,7 +1683,23 @@ function Update-WaitPanel($s) {
     $p = ([string]$k).Split('|')
     if ($p.Count -ge 2 -and -not $keep.ContainsKey($p[0] + '|' + $p[1])) { $script:waitSel.Remove($k) }
   }
+  # 多张卡时先给一条选择行：否则用户只能看到第一张。
   $card = $cards[0]
+  if ($cards.Count -gt 1) {
+    $pickKey = $null
+    foreach ($c in $cards) { if (([string]$c.id + '|' + [string]$c.rev) -eq [string]$script:waitPick) { $pickKey = $script:waitPick; $card = $c } }
+    if ($null -eq $pickKey) { $script:waitPick = [string]$card.id + '|' + [string]$card.rev }
+    $pickRow = New-Object System.Windows.Controls.WrapPanel
+    $pickRow.Margin = '0,0,0,6'
+    foreach ($c in $cards) {
+      $pickVal = [string]$c.id + '|' + [string]$c.rev
+      $pickKind = $(if ($pickVal -eq [string]$script:waitPick) { 'focus' } else { 'wait' })
+      $pickLabel = Get-IslandShortText ([string]$c.title)
+      if (-not $pickLabel) { $pickLabel = [string]$c.kind }
+      [void]$pickRow.Children.Add((New-IslandWaitButton $pickLabel $pickKind @{ mode = 'pick'; value = $pickVal }))
+    }
+    [void]$WaitBody.Children.Add($pickRow)
+  }
   $WaitTitle.Text = $(if ($card.title) { [string]$card.title } else { '等你处理' })
   Set-Brush $WaitTitle 'Foreground' (Get-IslandStateColor '#FFD60A')
   $WaitSub.Text = [string]$card.subtitle
@@ -1703,11 +1748,13 @@ function Update-WaitPanel($s) {
     return
   }
   if ($card.kind -eq 'task-adjust') {
+    Add-IslandCardRows $card
     [void]$WaitBody.Children.Add((New-IslandWaitButton '应用修改' 'focus' @{ card = $card; mode = 'decision'; value = 'apply' }))
     [void]$WaitBody.Children.Add((New-IslandWaitButton '拒绝' 'stop' @{ card = $card; mode = 'decision'; value = 'reject' }))
     return
   }
   if ($card.kind -eq 'sleep-confirm') {
+    Add-IslandCardRows $card
     [void]$WaitBody.Children.Add((New-IslandWaitButton '开始' 'focus' @{ card = $card; mode = 'decision'; value = 'start' }))
     return
   }
@@ -2561,7 +2608,8 @@ function Get-IslandTextColor([string]$role) {
   if ($script:appliedLight) {
     switch ($role) {
       'secondary' { return '#6C6C70' }
-      'faint' { return '#8E8E93' }
+      # 浅底上 #8E8E93 只有 2.92:1，小字号读不清；faint 与 secondary 同级保证 AA。
+      'faint' { return '#6C6C70' }
       'muted' { return '#48484A' }
       'accent' { return '#007AFF' }
       default { return '#1C1C1E' }
@@ -2569,7 +2617,8 @@ function Get-IslandTextColor([string]$role) {
   }
   switch ($role) {
     'secondary' { return '#8E8E93' }
-    'faint' { return '#636366' }
+    # 深底上 #636366 只有 3.28:1，同样抬到 secondary 档。
+    'faint' { return '#8E8E93' }
     'muted' { return '#AEAEB2' }
     'accent' { return '#7FB8FF' }
     default { return '#F5F5F7' }
@@ -2635,7 +2684,7 @@ function Apply-IslandTheme {
     }
     foreach ($el in @($PrimaryText, $IdleClock, $IdleTurns, $IdleTools, $IdleTokens, $IdleTime, $SessionTitle, $ContextText, $StepText, $ModelText)) { Set-Brush $el 'Foreground' (Get-IslandTextColor 'primary') }
     foreach ($el in @($SecondaryText, $IdleDate)) { Set-Brush $el 'Foreground' (Get-IslandTextColor 'secondary') }
-    foreach ($el in @($ContextLabel, $HeaderRight, $InfoText)) { Set-Brush $el 'Foreground' (Get-IslandTextColor 'faint') }
+    foreach ($el in @($ContextLabel, $HeaderRight, $InfoText, $WaitSub, $WaitHint)) { Set-Brush $el 'Foreground' (Get-IslandTextColor 'faint') }
     foreach ($el in @($CurrentStep, $SessionBadgeText)) { Set-Brush $el 'Foreground' (Get-IslandTextColor 'muted') }
     # 动作按钮：深色下是浅亮字，浅色下必须换深字浅底，否则黄/红/蓝字压在浅灰上基本看不见。
     $c = Get-IslandActionColors 'stop'
@@ -2648,10 +2697,12 @@ function Apply-IslandTheme {
     Set-Brush $BtnFollow 'Foreground' $c[0]; Set-Brush $BtnFollow 'Background' $c[1]
     $c = Get-IslandActionColors $(if ([string]$BtnPause.Content -like '*继续*') { 'resume' } else { 'pause' })
     Set-Brush $BtnPause 'Foreground' $c[0]; Set-Brush $BtnPause 'Background' $c[1]
-    # 主题切换后强制下一 tick 重绘全部分组（含展开态列表行）。
+    # 主题切换后强制下一 tick 重绘全部分组（含展开态列表行与等待面板）。
+    # lastWaitSig 必须一起清：等待卡签名不含颜色，不清就沿用旧主题的配色。
     $script:lastCompactSig = ''
     $script:lastExpandRenderedSig = ''
     $script:lastListSig = ''
+    $script:lastWaitSig = ''
   } catch { }
 }
 $win.Add_SizeChanged({

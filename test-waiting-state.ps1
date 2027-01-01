@@ -74,7 +74,33 @@ try {
   $f12 = New-Fixture $null $null $null @{ versions = @(
     @{ id = 'tc2'; rev = 7; kind = 'task-confirm'; phase = 'open'; posted = 10; title = '要改任务'; requiresHostShutdown = $true }
   ) }
-  $files = @($f0, $f1, $f2, $f3, $f4, $f5, $f6, $f7, $f8, $f9, $f10, $f11, $f12)
+  # 账本：task-adjust 带 rows（岛上必须把要改的条目显示出来，否则等于盲确认）
+  $f13 = New-Fixture $null $null $null @{ versions = @(
+    @{ id = 'adj'; rev = 8; kind = 'task-adjust'; phase = 'open'; posted = 10; title = '要改任务';
+       rows = @(
+         @{ key = 'r1'; op = 'add'; section = 'goal'; after = '增加一条新目标'; because = '用户要求' },
+         @{ key = 'r2'; op = 'edit'; after = '改验收项' },
+         @{ key = 'r3'; op = 'drop' },
+         @{ key = 'r4'; op = 'add'; section = 'goal'; after = '第四条应被截断' },
+         @{ key = 'r5'; op = 'add'; section = 'goal'; after = '第五条应被截断' },
+         @{ key = 'r6'; op = 'add'; section = 'goal'; after = '第六条应被截断' },
+         @{ key = 'r7'; op = 'add'; section = 'goal'; after = '第七条应被截断' }
+       ) }
+  ) }
+  # 账本：sleep-confirm 带 rows（label/value）
+  $f14 = New-Fixture $null $null $null @{ versions = @(
+    @{ id = 'slp'; rev = 9; kind = 'sleep-confirm'; phase = 'open'; posted = 10; title = '本轮要做什么';
+       rows = @(
+         @{ label = '目标'; value = '修四个问题' },
+         @{ label = '约束'; value = '只动 island 目录' }
+       ) }
+  ) }
+  # 账本：两张卡同时等待（岛上要有选择行，否则只能看到第一张）
+  $f15 = New-Fixture $null $null $null @{ versions = @(
+    @{ id = 'two-a'; rev = 1; kind = 'task-confirm'; phase = 'open'; posted = 10; title = '第一张' },
+    @{ id = 'two-b'; rev = 2; kind = 'task-confirm'; phase = 'open'; posted = 10; title = '第二张' }
+  ) }
+  $files = @($f0, $f1, $f2, $f3, $f4, $f5, $f6, $f7, $f8, $f9, $f10, $f11, $f12, $f13, $f14, $f15)
   $r5 = Read-IslandSessionRows $f5
   $r6 = Read-IslandSessionRows $f6
   $r7 = Read-IslandSessionRows $f7
@@ -83,6 +109,9 @@ try {
   $r10 = Read-IslandSessionRows $f10
   $r11 = Read-IslandSessionRows $f11
   $r12 = Read-IslandSessionRows $f12
+  $r13 = Read-IslandSessionRows $f13
+  $r14 = Read-IslandSessionRows $f14
+  $r15 = Read-IslandSessionRows $f15
   $w0 = Get-IslandWaitingState (Read-IslandSessionRows $f0).waiting
   $w1 = Get-IslandWaitingState (Read-IslandSessionRows $f1).waiting
   $w2 = Get-IslandWaitingState (Read-IslandSessionRows $f2).waiting
@@ -120,6 +149,10 @@ try {
     optionalQuestionsKept = (@($r11.waitingCards[0].questions).Count -eq 2 -and $r11.waitingCards[0].questions[0].type -eq 'text' -and $r11.waitingCards[0].questions[0].optional -eq $true -and $r11.waitingCards[0].questions[1].optional -eq $true)
     refusedConfirmFlag = (@($r12.waitingCards).Count -eq 1 -and $r12.waitingCards[0].requiresHostShutdown -eq $true)
     cardCarriesSessionId = ($r5.waitingCards[0].sessionId -eq (Get-IslandSessionId $f5))
+    adjustRowsCarried = (@($r13.waitingCards).Count -eq 1 -and @($r13.waitingCards[0].rows).Count -eq 6 -and $r13.waitingCards[0].rows[0].op -eq 'add' -and $r13.waitingCards[0].rows[0].section -eq 'goal' -and $r13.waitingCards[0].rows[0].after -eq '增加一条新目标' -and $r13.waitingCards[0].rows[1].op -eq 'edit' -and $r13.waitingCards[0].rows[2].op -eq 'drop')
+    sleepRowsCarried = (@($r14.waitingCards).Count -eq 1 -and @($r14.waitingCards[0].rows).Count -eq 2 -and $r14.waitingCards[0].rows[0].label -eq '目标' -and $r14.waitingCards[0].rows[0].value -eq '修四个问题')
+    multiCardsKept = (@($r15.waitingCards).Count -eq 2 -and $r15.waitingCards[0].id -eq 'two-a' -and $r15.waitingCards[1].id -eq 'two-b')
+    rowsEmptyForSimpleCards = (@($r8.waitingCards[0].rows).Count -eq 0)
   }
   $checks | ConvertTo-Json -Compress
   $bad = @($checks.PSObject.Properties | Where-Object { -not $_.Value })

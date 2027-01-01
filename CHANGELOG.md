@@ -31,6 +31,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `task-confirm` 带 `requiresHostShutdown` 时仍显示「确认开始」（宿主会拒绝）；现在镜像宿主只提示去 DSH 改任务。
 - `act` 成功固定显示「已执行」，忽略宿主返回文案（如「已把选择发给模型」）；现在回显宿主文案。
 - 等待签名只含 `waiting.kind`：同一会话从「等确认」变成「等回答」以外的卡片变化（如新增一张 action 卡而 kind 不变）时不会重算展开面板，WaitPanel 与 ActivePanel 叠在一起；现在签名含卡片列表与 `phase`。
+- `task-adjust` / `sleep-confirm` 的正文就是 `rows`（要改哪几条、改成什么；本轮要做什么），岛上只画了「应用修改 / 拒绝 / 开始」三个按钮，等于盲确认。现在从投影抽出 `rows`（最多 6 条）并按「增加 · goal：…」的形式渲染在按钮之上。
+- `op` 映射补上真实投影用的 `edit` / `drop`（原先只有 add/update/remove，界面直接漏出英文 `edit ·` / `drop ·`）；`drop` 行只有 `key`，回退用 key 当标识。
+- 多张卡同时等待时只看得到第一张，其余只有一行「还有 N 张卡在等你」；现在先给一条卡片选择行，点哪张就切到哪张。
+- 主题切换后等待面板不重绘：`Apply-IslandTheme` 清了紧凑/展开/列表三个签名，唯独没清 `lastWaitSig`，而等待卡签名不含任何颜色输入，于是深色→浅色后副标题、提示、行文字、按钮全部沿用旧主题配色（浅色压浅底）。
+- 浅色主题下副标题/提示读不清：`faint` 取 `#8E8E93`，对浅底 `#F2F2F7` 仅 2.92:1；`WaitSub` / `WaitHint` 的 Foreground 又写死在 XAML 里从不重刷。现在浅色 `faint` 抬到 `#6C6C70`（4.69:1），深色 `#636366`（3.28:1）抬到 `#8E8E93`（6.02:1），并把两个控件纳入主题刷色。
 
 ## [1.6.0] - 2027-01-01
 

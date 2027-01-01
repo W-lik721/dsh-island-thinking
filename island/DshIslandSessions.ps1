@@ -293,6 +293,22 @@ function Get-IslandCardWaiting($rowsEl, [string]$sessionId = '') {
         }
       }
 
+      # task-adjust / sleep-confirm 的正文就在 rows 里：岛上不显示就等于盲确认。
+      $rows = @()
+      $rowsEl = Get-IslandJsonProperty $el 'rows'
+      if ($rowsEl -and $rowsEl.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) {
+        foreach ($r in $rowsEl.EnumerateArray()) {
+          if ($rows.Count -ge 6) { break }
+          $rows += [pscustomobject]@{
+            op = (Get-IslandJsonString (Get-IslandJsonProperty $r 'op'))
+            section = (Get-IslandJsonString (Get-IslandJsonProperty $r 'section'))
+            label = (Get-IslandJsonString (Get-IslandJsonProperty $r 'label'))
+            after = (Get-IslandJsonString (Get-IslandJsonProperty $r 'after'))
+            value = (Get-IslandJsonString (Get-IslandJsonProperty $r 'value'))
+          }
+        }
+      }
+
       $list.Add([pscustomobject]@{
         id = (Get-IslandJsonString (Get-IslandJsonProperty $el 'id'))
         rev = [long]$entry.rev
@@ -304,6 +320,7 @@ function Get-IslandCardWaiting($rowsEl, [string]$sessionId = '') {
         requiresHostShutdown = (Get-IslandJsonBool (Get-IslandJsonProperty $el 'requiresHostShutdown'))
         questions = $questions
         actions = $actions
+        rows = $rows
       })
     }
     return @($list | Sort-Object -Property rev)
