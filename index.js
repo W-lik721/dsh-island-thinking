@@ -34,7 +34,8 @@ const STATE_DIR = path.join(process.env.APPDATA || process.env.USERPROFILE || '.
 const SETTINGS_FILE = path.join(STATE_DIR, 'settings.json');
 const PID_FILE = path.join(STATE_DIR, 'island-pids.json');
 // 默认值单一来源：island/defaults.json（PS 侧的 DshIsland.ps1 也读同一份）。
-const DEFAULTS = (() => { try { const r = JSON.parse(fs.readFileSync(path.join(MODULE_DIR, 'island', 'defaults.json'), 'utf8')); return { enabled: r.enabled !== false, backgroundOnly: r.backgroundOnly !== false, transparent: r.transparent !== false, clickThrough: r.clickThrough === true, completionPulse: r.completionPulse !== false }; } catch { return { enabled: true, backgroundOnly: true, transparent: true, clickThrough: false, completionPulse: true }; } })();
+function clampScale(value) { const n = Number(value); return Number.isFinite(n) ? Math.max(0.8, Math.min(1, n)) : 1; }
+const DEFAULTS = (() => { try { const r = JSON.parse(fs.readFileSync(path.join(MODULE_DIR, 'island', 'defaults.json'), 'utf8')); return { enabled: r.enabled !== false, backgroundOnly: r.backgroundOnly !== false, transparent: r.transparent !== false, clickThrough: r.clickThrough === true, completionPulse: r.completionPulse !== false, scale: clampScale(r.scale), hotkey: typeof r.hotkey === 'string' ? r.hotkey : '', backdrop: r.backdrop === 'acrylic' ? 'acrylic' : 'solid' }; } catch { return { enabled: true, backgroundOnly: true, transparent: true, clickThrough: false, completionPulse: true, scale: 1, hotkey: '', backdrop: 'solid' }; } })();
 const WATCHDOG_MS = Math.max(1000, Number(process.env.DSH_ISLAND_WATCHDOG_MS || 3000));
 const START_COOLDOWN_MS = Math.max(0, Number(process.env.DSH_ISLAND_START_COOLDOWN_MS || 2000));
 const STOP_WAIT_MS = 5000;
@@ -188,8 +189,22 @@ function normalizeSettings(raw, base = DEFAULTS) {
   const source = raw && typeof raw === 'object' ? raw : {};
   const value = {};
   for (const key of Object.keys(DEFAULTS)) {
-    const fallback = typeof base?.[key] === 'boolean' ? base[key] : DEFAULTS[key];
-    value[key] = typeof source[key] === 'boolean' ? source[key] : fallback;
+    if (typeof DEFAULTS[key] === 'boolean') {
+      const fallback = typeof base?.[key] === 'boolean' ? base[key] : DEFAULTS[key];
+      value[key] = typeof source[key] === 'boolean' ? source[key] : fallback;
+    } else if (key === 'scale') {
+      // 尺寸是 0.8–1.0 的数字；传进来别的东西就落回当前值（写设置）/默认值（读文件）。
+      const fallback = Number.isFinite(Number(base?.[key])) ? Number(base[key]) : DEFAULTS.scale;
+      value[key] = clampScale(typeof source[key] === 'number' && Number.isFinite(source[key]) ? source[key] : fallback);
+    } else if (key === 'backdrop') {
+      // 只有 solid / acrylic 两个值，别的都落回当前值（写设置）或默认值（读文件）。
+      const fallback = base?.backdrop === 'acrylic' ? 'acrylic' : DEFAULTS.backdrop;
+      value[key] = source[key] === 'acrylic' || source[key] === 'solid' ? source[key] : fallback;
+    } else {
+      // 快捷键是字符串（如 "Ctrl+Alt+I"，空 = 用内置候选），长度截断防脏数据。
+      const fallback = typeof base?.[key] === 'string' ? base[key] : DEFAULTS.hotkey;
+      value[key] = typeof source[key] === 'string' ? source[key].trim().slice(0, 32) : fallback;
+    }
   }
   return value;
 }
@@ -714,12 +729,15 @@ export function apply(ctx) {
       }
       if (req.method === 'POST' && (url.pathname === '/settings' || url.pathname === '/api/settings')) {
         const body = await readBody(req);
-        const next = writeSettings({ ...readSettings(), ...body });
+        const prev = readSettings();
+        const next = writeSettings({ ...prev, ...body });
         if (url.searchParams.get('fast') === '1') {
           send(req, res, 200, { settings: next });
           return;
         }
-        if (next.enabled) await ensureStarted(gen);
+        // backdrop 只在建窗口时读一次：改了必须重启进程才生效。
+        const backdropChanged = next.backdrop !== prev.backdrop;
+        if (next.enabled) { if (backdropChanged) await stopIsland(); await ensureStarted(gen); }
         else await stopIsland();
         send(req, res, 200, await snapshot());
         return;

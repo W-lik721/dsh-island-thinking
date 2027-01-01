@@ -18,15 +18,20 @@ const env = {
   ...process.env,
   APPDATA: appdata,
   DSH_ISLAND_STATE_DIR: stateDir,
-  DSH_ISLAND_MARKET_SETTINGS: path.join(root, 'missing-market-settings.json'),
   DSH_ISLAND_NO_TIMER: '1',
   DSH_ISLAND_MUTEX: 'DshIslandTest-' + process.pid + '-' + Date.now(),
 };
 const checks = {};
 try {
   checks.hasBundledIconPath = text.includes("Join-Path $PSScriptRoot 'deepseek.svg'");
-  checks.hasLegacyMarketFallback = text.includes('$LegacyMarketSettings') && text.includes('D:/dsh-data/dsh-island/settings.json');
-  checks.hasDefaultScale = text.includes('$script:cfgScale = 1.0') && !text.includes('$script:cfgPos = ');
+  // 尺寸/快捷键已归位到岛自己的 settings.json：市场插件耦合必须彻底消失，否则这条断言失败。
+  checks.marketCouplingRemoved = !text.includes('$LegacyMarketSettings') && !text.includes('Read-MarketSettings');
+  checks.scaleFromOwnSettings = text.includes("\$res.scale = [Math]::Max(0.8, [Math]::Min(1.0,")
+    && text.includes("\$sc = \$o.PSObject.Properties['scale']")
+    && text.includes('$wantScale = [double]$cfg.scale');
+  checks.hotkeyFromOwnSettings = text.includes('function ConvertTo-IslandHotkey([string]$text)')
+    && text.includes('function Get-IslandHotkeyCandidates')
+    && text.includes('$candidates = @(Get-IslandHotkeyCandidates)');
   checks.hasSessionExpiryRule = sessions.includes('function Test-IslandSessionActive([bool]$turnWork, [int]$openStep, [DateTime]$mtimeUtc)')
     && sessions.includes('$active = Test-IslandSessionActive $turnWork $openStep $mt')
     && sessions.includes('$cached.Active = (Test-IslandSessionActive $cached.TurnWork $cached.OpenStep $cached.MtimeUtc)');
@@ -37,7 +42,7 @@ try {
     && sessions.includes('$scope.Archived.ContainsKey($sid)');
   checks.titlePrefersLiveValue = sessions.includes('if ($rows.title -and $rows.title.val) { $title = [string]$rows.title.val }')
     && sessions.includes('if (-not $title -and $rows.titleSnapshot');
-  checks.dragAndPosition = text.includes('$script:cfgScale = 1.0') && !text.includes('$script:cfgPos = ')
+  checks.dragAndPosition = !text.includes('$script:cfgPos = ')
     && text.includes('$CompactRow.Add_MouseLeftButtonUp') && text.includes('$win.DragMove()')
     && text.includes('Save-IslandPosition') && text.includes('Reset-IslandPosition')
     && text.includes('Set-DefaultPosition');

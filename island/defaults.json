@@ -3,5 +3,8 @@
   "backgroundOnly": true,
   "transparent": true,
   "clickThrough": false,
-  "completionPulse": true
+  "completionPulse": true,
+  "scale": 1.0,
+  "hotkey": "",
+  "backdrop": "solid"
 }

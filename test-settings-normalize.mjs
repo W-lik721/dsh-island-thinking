@@ -7,8 +7,10 @@ import { fileURLToPath } from 'node:url';
 const source = path.dirname(fileURLToPath(import.meta.url));
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-island-settings-'));
 const code = fs.readFileSync(path.join(source, 'index.js'), 'utf8');
-const defaultsStart = code.indexOf('const DEFAULTS =');
-const defaultsEnd = code.indexOf(String.fromCharCode(10), defaultsStart);
+// clampScale 与 DEFAULTS 相邻；从前者开始切，snippet 里才有它可用。
+const clampStart = code.indexOf('function clampScale');
+const defaultsStart = clampStart >= 0 ? clampStart : code.indexOf('const DEFAULTS =');
+const defaultsEnd = code.indexOf(String.fromCharCode(10), code.indexOf('const DEFAULTS ='));
 const settingsStart = code.indexOf('function normalizeSettings');
 const settingsEnd = code.indexOf('function buildPidScript');
 if (defaultsStart < 0 || defaultsEnd < 0 || settingsStart < 0 || settingsEnd <= settingsStart) throw new Error('settings block not found');
@@ -41,6 +43,21 @@ try {
   checks.partialFileDefaults = partial.clickThrough === true && partial.transparent === api.DEFAULTS.transparent;
   api.writeSettings({ ...api.readSettings(), clickThrough: false });
   checks.readFalse = api.readSettings().clickThrough === false;
+  // scale / hotkey 是新增的非布尔键：要能存、能读、能夹范围、能去空格，且不被归一化丢掉。
+  checks.scaleDefaultOne = api.DEFAULTS.scale === 1 && api.readSettings().scale === 1;
+  api.writeSettings({ ...api.readSettings(), scale: 0.9, hotkey: ' Ctrl+Alt+F9 ' });
+  checks.scalePersisted = Math.abs(api.readSettings().scale - 0.9) < 1e-9;
+  checks.hotkeyTrimmed = api.readSettings().hotkey === 'Ctrl+Alt+F9';
+  api.writeSettings({ ...api.readSettings(), scale: 0.1 });
+  checks.scaleClamped = Math.abs(api.readSettings().scale - 0.8) < 1e-9;
+  api.writeSettings({ ...api.readSettings(), hotkey: 42 });
+  checks.hotkeyInvalidKeeps = api.readSettings().hotkey === 'Ctrl+Alt+F9';
+  // backdrop 是枚举键：solid / acrylic 可存，别的值保持当前值。
+  checks.backdropDefault = api.DEFAULTS.backdrop === 'solid' && api.readSettings().backdrop === 'solid';
+  api.writeSettings({ ...api.readSettings(), backdrop: 'acrylic' });
+  checks.backdropPersisted = api.readSettings().backdrop === 'acrylic';
+  api.writeSettings({ ...api.readSettings(), backdrop: 'blur' });
+  checks.backdropInvalidKeeps = api.readSettings().backdrop === 'acrylic';
   console.log(JSON.stringify({ checks, all: Object.values(checks).every(Boolean) }, null, 2));
   exitCode = Object.values(checks).every(Boolean) ? 0 : 1;
 } finally {

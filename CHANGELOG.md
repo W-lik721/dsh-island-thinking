@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2027-01-01
+
+### Added
+
+- 等待态：会话投影里出现待回答提问（userQuestions）、待确认动作卡（actionCards）或待处理收件箱（inbox）时，岛改为琥珀色 `#FFD60A` 并显示「等你回答 / 等你确认 / 有待处理」，优先级 提问 > 动作卡 > 收件箱。等待期间看门狗保持运行，文件变化仍能唤醒；任务标题/下一步继续显示在展开态。
+- 会话行点击改为先固定该会话，再把 DSH 窗口切到前台（宿主目前没有打开指定会话的接口，只做聚焦）。
+- 新增 `scale`（0.8–1.0）与 `hotkey`（如 `Ctrl+Alt+I`）两个设置项，均落在岛自己的 `settings.json`，不再读市场插件的配置；defaults.json 同步补上三项（含 `backdrop`），设置卡新增「尺寸」三档与「鼠标穿透快捷键」输入行。
+- 毛玻璃背景（`backdrop: "acrylic"`）：非分层窗口走 DWM 亚克力——先 `DwmExtendFrameIntoClientArea(-1)` 把客户区变成玻璃，再设 `DWMWA_USE_IMMERSIVE_DARK_MODE` 跟随深浅主题，然后 `DWMWA_SYSTEMBACKDROP_TYPE=3`（失败回退 AccentPolicy），最后设圆角。设置卡新增「毛玻璃背景」开关，切换会重启岛进程。默认仍为纯色（solid）。
+
+### Changed
+
+- W32 interop 的 C# 类型改为按源码 SHA256 缓存 dll：首次启动编译一次，之后 `Add-Type -Path` 直接加载。省掉 Roslyn 常驻（实测私有内存 148.9MB → ~97MB，工作集 285MB → ~200MB）。
+
+### Fixed
+
+- 深色主题下毛玻璃发灰：窗口不设沉浸式深色标记时 DWM 按浅色画一层奶白底。
 ## [1.5.10] - 2026-12-30
 
 ### Fixed

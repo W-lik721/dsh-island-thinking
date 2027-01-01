@@ -221,7 +221,7 @@ window.__ModuleLoader__.load({
         }
       };
 
-      const settings = data && data.settings ? data.settings : { enabled: true, backgroundOnly: true, transparent: true, clickThrough: false, completionPulse: true };
+      const settings = data && data.settings ? data.settings : { enabled: true, backgroundOnly: true, transparent: true, clickThrough: false, completionPulse: true, scale: 1, hotkey: '', backdrop: 'solid' };
       const running = Boolean(data && data.running);
 
       return h('div', { style: { display: 'flex', flexDirection: 'column', padding: '2px 0 4px' } },
@@ -243,6 +243,10 @@ window.__ModuleLoader__.load({
           value: settings.transparent, disabled: busy, onChange: value => void update({ transparent: value }),
         }),
         h(SwitchRow, {
+          label: '毛玻璃背景', hint: '开启后改用 DWM 亚克力模糊，能看到桌面颜色透上来；关掉是现在的实心半透明。切换需要重启岛进程，约 1 秒。',
+          value: settings.backdrop === 'acrylic', disabled: busy, onChange: value => void update({ backdrop: value ? 'acrylic' : 'solid' }),
+        }),
+        h(SwitchRow, {
           label: '鼠标穿透', hint: '开启后点击会落到下层窗口，岛上的按钮暂时点不到；按 Ctrl+Alt+I 可切回交互，冲突时依次回退 Ctrl+Alt+Shift+I、Ctrl+Alt+Shift+U。',
           value: settings.clickThrough, disabled: busy, onChange: value => void update({ clickThrough: value }),
         }),
@@ -250,6 +254,49 @@ window.__ModuleLoader__.load({
           label: '任务完成时脉冲提示', hint: '任务刚完成时，岛上的状态点会闪烁 3 秒并变绿，方便你没盯着屏幕也能注意到。',
           value: settings.completionPulse, disabled: busy, onChange: value => void update({ completionPulse: value }),
         }),
+        h('div', { style: rowStyle },
+          h('div', { style: { flex: 1, minWidth: 0 } },
+            h('div', { style: labelStyle }, '尺寸'),
+            h('div', { style: hintStyle }, '岛的整体缩放，80%–100%。这里是唯一来源，不再跟随市场插件的设置。'),
+          ),
+          h('div', { style: { display: 'flex', gap: 6, flex: 'none', marginTop: 3 } },
+            ...[0.8, 0.9, 1].map(scale => h('button', {
+              key: String(scale), type: 'button',
+              'aria-pressed': Math.abs(Number(settings.scale ?? 1) - scale) < 0.001 ? 'true' : 'false',
+              disabled: busy,
+              onClick: () => void update({ scale }),
+              style: {
+                minWidth: 46, height: 28, padding: '0 9px', borderRadius: 7, cursor: 'pointer',
+                border: '1px solid ' + (Math.abs(Number(settings.scale ?? 1) - scale) < 0.001 ? 'rgba(64,158,255,0.95)' : 'rgba(127,127,127,0.35)'),
+                background: Math.abs(Number(settings.scale ?? 1) - scale) < 0.001 ? 'rgba(64,158,255,0.16)' : 'transparent',
+                color: 'inherit', fontSize: 12,
+              },
+            }, Math.round(scale * 100) + '%')),
+          ),
+        ),
+        h('div', { style: rowStyle },
+          h('div', { style: { flex: 1, minWidth: 0 } },
+            h('div', { style: labelStyle }, '鼠标穿透快捷键'),
+            h('div', { style: hintStyle }, '留空则自动挑 Ctrl+Alt+I → Ctrl+Alt+Shift+I → Ctrl+Alt+Shift+U 中可用的一个；填了就先试它，如 Ctrl+Alt+F9。改完回车或点「保存」，岛隐藏时最多 8 秒生效。'),
+          ),
+          h('div', { style: { display: 'flex', gap: 6, flex: 'none', marginTop: 3 } },
+            h('input', {
+              key: 'hotkey-' + String(settings.hotkey || ''),
+              type: 'text', defaultValue: settings.hotkey || '', placeholder: 'Ctrl+Alt+I',
+              disabled: busy, spellCheck: false,
+              style: { width: 130, height: 28, padding: '0 8px', borderRadius: 7, fontSize: 12, border: '1px solid rgba(127,127,127,0.35)', background: 'transparent', color: 'inherit' },
+              onKeyDown: event => { if (event && event.key === 'Enter') { event.preventDefault(); void update({ hotkey: String(event.target.value || '').trim() }); } },
+            }),
+            h('button', {
+              type: 'button', disabled: busy,
+              onClick: event => {
+                const input = event && event.currentTarget && event.currentTarget.previousElementSibling;
+                void update({ hotkey: String((input && input.value) || '').trim() });
+              },
+              style: { height: 28, padding: '0 10px', borderRadius: 7, fontSize: 12, cursor: 'pointer', border: '1px solid rgba(127,127,127,0.45)', background: 'transparent', color: 'inherit' },
+            }, '保存'),
+          ),
+        ),
         h('div', { style: { marginTop: 16, paddingTop: 12, borderTop: '1px solid rgba(127,127,127,0.16)' } },
           h('div', { style: { fontSize: 12.5, fontWeight: 700, lineHeight: 1.5 } }, '思考视图'),
           h('div', { style: { ...hintStyle, marginTop: 2 } }, '与思考视图插件共用同一份设置；这里改完，右侧「思考」标签页和输入框旁的旁白行会立即同步。'),

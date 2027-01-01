@@ -30,6 +30,7 @@ function Update-SnapshotTimeState($snap, $selected) {
     $snap.narr = '空闲'
   }
   $snap.hasTask = (($snap.total -gt 0) -and ((-not $snap.idle) -or $snap.paused))
+  Set-IslandWaitingState $snap
 }
 
 function Get-IslandCompletionState {
@@ -217,6 +218,33 @@ function ConvertTo-IslandContextDays($element, [string]$OnlyKey = '') {
 }
 
 function Read-IslandSessionRows([string]$path) {
+  # 只数「等你处理」的条目数，不构造明细：岛上只需要知道有没有、有几个。
+  function Get-IslandWaitingCounts($rowsEl) {
+    $questions = 0
+    $inbox = 0
+    $cards = 0
+    try {
+      $activeEl = Get-IslandJsonProperty (Get-IslandJsonProperty (Get-IslandJsonProperty (Get-IslandJsonProperty $rowsEl 'userQuestions') 'val') 'questions') 'active'
+      if ($null -ne $activeEl -and $activeEl.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) { $questions = $activeEl.GetArrayLength() }
+    } catch { }
+    try {
+      $vEl = Get-IslandJsonProperty (Get-IslandJsonProperty $rowsEl 'inbox') 'val'
+      if ($null -ne $vEl) {
+        foreach ($k in @('next-turn', 'next-step')) {
+          $qEl = Get-IslandJsonProperty (Get-IslandJsonProperty $vEl 'queues') $k
+          if ($null -ne $qEl -and $qEl.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) { $inbox += $qEl.GetArrayLength() }
+        }
+        $pEl = Get-IslandJsonProperty (Get-IslandJsonProperty $vEl 'claim') 'pending'
+        if ($null -ne $pEl -and $pEl.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) { $inbox += $pEl.GetArrayLength() }
+      }
+    } catch { }
+    try {
+      $psEl = Get-IslandJsonProperty (Get-IslandJsonProperty (Get-IslandJsonProperty $rowsEl 'actionCards') 'val') 'pendingStatus'
+      if ($null -ne $psEl -and $psEl.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) { $cards = @($psEl.EnumerateObject()).Count }
+    } catch { }
+    return [pscustomobject]@{ questions = $questions; inbox = $inbox; cards = $cards }
+  }
+
   $doc = $null
   $stream = $null
   try {
@@ -299,6 +327,7 @@ function Read-IslandSessionRows([string]$path) {
       titleSnapshot = [pscustomobject]@{ val = [pscustomobject]@{ title = (Get-IslandJsonString (Get-IslandJsonProperty (Get-IslandJsonProperty (Get-IslandJsonProperty $rowsEl 'titleSnapshot') 'val') 'title')) } }
       sessionListMetadata = [pscustomobject]@{ val = [pscustomobject]@{ lastPromptAt = (Get-IslandJsonDouble (Get-IslandJsonProperty (Get-IslandJsonProperty (Get-IslandJsonProperty $rowsEl 'sessionListMetadata') 'val') 'lastPromptAt')) } }
       contextActivity = [pscustomobject]@{ val = $ca }
+      waiting = (Get-IslandWaitingCounts $rowsEl)
     }
   } catch {
     return $null
@@ -590,6 +619,31 @@ function Get-IslandSessionView([string]$SelectedId) {
   $script:IslandViewCacheKey = $cacheKey
   $script:IslandViewCache = $view
   return $view
+}
+
+function Set-IslandWaitingState($snap) {
+  # 等待用户时不要退回内置时钟：主行直接说明在等什么，琥珀色与暂停态区分开。
+  # 快照新建与缓存命中两条路径共用这一处判定。
+  if (-not $snap -or -not $snap.waiting.kind -or -not $snap.idle -or $snap.paused) { return }
+  $snap.state = [string]$snap.waiting.text
+  $snap.color = '#FFD60A'
+  $snap.narr = [string]$snap.waiting.text
+}
+
+function Get-IslandWaitingState($counts) {
+  # counts 来自 Read-IslandSessionRows 的 waiting 字段（提问卡/收件箱/动作卡条目数）。
+  # 只做优先级判定：提问题 > 待确认 > 待处理。
+  # 不提 approvalState：它只有策略(policy/approval)，没有「有待审批」语义。
+  $questions = 0; $inbox = 0; $cards = 0
+  if ($counts) {
+    $questions = [int]$counts.questions
+    $inbox = [int]$counts.inbox
+    $cards = [int]$counts.cards
+  }
+  if ($questions -gt 0) { return [pscustomobject]@{ kind = 'answer'; text = '等你回答'; count = $questions } }
+  if ($cards -gt 0) { return [pscustomobject]@{ kind = 'confirm'; text = '等你确认'; count = $cards } }
+  if ($inbox -gt 0) { return [pscustomobject]@{ kind = 'inbox'; text = '有待处理'; count = $inbox } }
+  return [pscustomobject]@{ kind = ''; text = ''; count = 0 }
 }
 
 Read-IslandSelectionState | Out-Null

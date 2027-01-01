@@ -1,6 +1,6 @@
 {
   "name": "dsh-island-thinking",
-  "version": "1.5.10",
+  "version": "1.6.0",
   "private": true,
   "type": "module",
   "description": "Lifecycle-managed DshIsland desktop capsule plus the merged thinking-view: startup, watchdog restart, shutdown cleanup, master switch, background-only display, thinking tab/dock and shared thinking-view settings.",

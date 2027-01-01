@@ -24,25 +24,26 @@ $StateDir = if ($env:DSH_ISLAND_STATE_DIR) { $env:DSH_ISLAND_STATE_DIR }
   }
 if (-not (Test-Path $StateDir)) { New-Item -ItemType Directory -Path $StateDir -Force | Out-Null }
 $SettingsFile = Join-Path $StateDir 'settings.json'
-$MarketSettings = if ($env:DSH_ISLAND_MARKET_SETTINGS) { $env:DSH_ISLAND_MARKET_SETTINGS } else { Join-Path $PSScriptRoot 'dsh-island.settings.json' }
-$LegacyMarketSettings = 'D:/dsh-data/dsh-island/settings.json'
 $script:CacheDir = $CacheDir
 $script:IslandSelectionFile = Join-Path $StateDir 'sessions.json'
 . (Join-Path $PSScriptRoot 'DshIslandSessions.ps1')
 
 $script:lastSettingsMtime = [long]0
 # 默认值与 index.js 共用同一份 island/defaults.json，避免两处漂移。
-$IslandDefaults = @{ enabled = $true; backgroundOnly = $true; transparent = $true; clickThrough = $false; completionPulse = $true }
+$IslandDefaults = @{ enabled = $true; backgroundOnly = $true; transparent = $true; clickThrough = $false; completionPulse = $true; scale = 1.0; hotkey = ''; backdrop = 'solid' }
 try {
   $defPath = Join-Path $PSScriptRoot 'defaults.json'
   if (Test-Path -LiteralPath $defPath) {
     $def = Get-Content -LiteralPath $defPath -Raw -Encoding UTF8 | ConvertFrom-Json
     foreach ($k in @('enabled', 'backgroundOnly', 'transparent', 'clickThrough', 'completionPulse')) { if ($null -ne $def.$k) { $IslandDefaults[$k] = [bool]$def.$k } }
+    if ($null -ne $def.scale) { $IslandDefaults.scale = [double]$def.scale }
+    if ($def.hotkey -is [string]) { $IslandDefaults.hotkey = [string]$def.hotkey }
+    if ($def.backdrop -is [string] -and $def.backdrop -eq 'acrylic') { $IslandDefaults.backdrop = 'acrylic' }
   }
 } catch { }
-$script:lastGoodSettings = [pscustomobject]@{ enabled = $IslandDefaults.enabled; backgroundOnly = $IslandDefaults.backgroundOnly; transparent = $IslandDefaults.transparent; clickThrough = $IslandDefaults.clickThrough; completionPulse = $IslandDefaults.completionPulse; posX = $null; posY = $null; mtime = [long]0 }
+$script:lastGoodSettings = [pscustomobject]@{ enabled = $IslandDefaults.enabled; backgroundOnly = $IslandDefaults.backgroundOnly; transparent = $IslandDefaults.transparent; clickThrough = $IslandDefaults.clickThrough; completionPulse = $IslandDefaults.completionPulse; scale = [double]$IslandDefaults.scale; hotkey = [string]$IslandDefaults.hotkey; backdrop = [string]$IslandDefaults.backdrop; posX = $null; posY = $null; mtime = [long]0 }
 function Read-IslandSettings {
-  # 拷贝上一份好值做基线；8 个字段的表只在初始化 lastGoodSettings 时维护一次，避免两处漂移。
+  # 拷贝上一份好值做基线；字段表只在初始化 lastGoodSettings 时维护一次，避免两处漂移。
   $res = $script:lastGoodSettings.PSObject.Copy()
   try {
     if (Test-Path -LiteralPath $SettingsFile) {
@@ -64,6 +65,15 @@ function Read-IslandSettings {
       if ($px -and (($px.Value -is [double]) -or ($px.Value -is [int]) -or ($px.Value -is [long]))) { $res.posX = [double]$px.Value }
       $py = $o.PSObject.Properties['posY']
       if ($py -and (($py.Value -is [double]) -or ($py.Value -is [int]) -or ($py.Value -is [long]))) { $res.posY = [double]$py.Value }
+      # 尺寸归位到岛自己的设置（0.8–1.0），不再依赖市场插件settings。
+      $sc = $o.PSObject.Properties['scale']
+      if ($sc -and (($sc.Value -is [double]) -or ($sc.Value -is [int]) -or ($sc.Value -is [long]) -or ($sc.Value -is [decimal]))) { $res.scale = [Math]::Max(0.8, [Math]::Min(1.0, [double]$sc.Value)) }
+      # 快捷键：settings.json 的 hotkey 形如 "Ctrl+Alt+I"，空表示用内置候选。
+      $hk = $o.PSObject.Properties['hotkey']
+      if ($hk -and ($hk.Value -is [string])) { $res.hotkey = ([string]$hk.Value).Trim() }
+      # 毛玻璃只能在建窗口时决定（分层窗口拿不到 DWM 合成），改这个需要重启岛。
+      $bd = $o.PSObject.Properties['backdrop']
+      if ($bd -and ($bd.Value -is [string]) -and $bd.Value -eq 'acrylic') { $res.backdrop = 'acrylic' } else { $res.backdrop = 'solid' }
       $script:lastSettingsMtime = $mtime
       $script:lastGoodSettings = $res
     }
@@ -161,6 +171,7 @@ public class W32 {
  public const int MOD_ALT = 0x1;
  public const int MOD_CONTROL = 0x2;
  public const int MOD_SHIFT = 0x4;
+ public const int MOD_WIN = 0x8;
  public const int MOD_NOREPEAT = 0x4000;
  public static bool MakeToolWindow(IntPtr h) {
   if (h == IntPtr.Zero) { return false; }
@@ -250,6 +261,58 @@ public class W32 {
  public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
  public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
  public const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
+ public const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+ public const int DWMWCP_ROUND = 2;
+ [StructLayout(LayoutKind.Sequential)] public struct ACCENTPOLICY { public int AccentState; public int AccentFlags; public int GradientColor; public int AnimationId; }
+ [StructLayout(LayoutKind.Sequential)] public struct MARGINS { public int Left, Right, Top, Bottom; }
+ [StructLayout(LayoutKind.Sequential)] public struct WINCOMPATTRDATA { public int Attribute; public IntPtr Data; public int SizeOfData; }
+ [DllImport("user32.dll")] public static extern int SetWindowCompositionAttribute(IntPtr h, ref WINCOMPATTRDATA data);
+ [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int value, int size);
+ [DllImport("dwmapi.dll")] public static extern int DwmExtendFrameIntoClientArea(IntPtr h, ref MARGINS margins);
+ public static bool EnableAcrylic(IntPtr h, uint tintAbgr) {
+  if (h == IntPtr.Zero) { return false; }
+  ACCENTPOLICY accent = new ACCENTPOLICY();
+  accent.AccentState = 4;
+  accent.AccentFlags = 2;
+  accent.GradientColor = unchecked((int)tintAbgr);
+  int size = Marshal.SizeOf(accent);
+  IntPtr p = Marshal.AllocHGlobal(size);
+  try {
+   Marshal.StructureToPtr(accent, p, false);
+   WINCOMPATTRDATA data = new WINCOMPATTRDATA();
+   data.Attribute = 19;
+   data.Data = p;
+   data.SizeOfData = size;
+   return SetWindowCompositionAttribute(h, ref data) != 0;
+  } finally { Marshal.FreeHGlobal(p); }
+ }
+ // Win11 22H2+ 的系统背景：3 = DWMSBT_TRANSIENTWINDOW（亚克力），2 = Mica。
+ // 比 Win10 时代的 SetWindowCompositionAttribute 稳，且不会把系统强调色糊上来。
+ // 把整块客户区改成「单层玻璃」：没有它，非分层 WPF 窗口的 D3D 表面是不透明的黑，
+ // DWM 背景/亚克力不会合成进来（实测玻璃里只有 #040406），这就是必须的一步。
+ public static bool ExtendGlass(IntPtr h) {
+  if (h == IntPtr.Zero) { return false; }
+  MARGINS m = new MARGINS();
+  m.Left = -1; m.Right = -1; m.Top = -1; m.Bottom = -1;
+  return DwmExtendFrameIntoClientArea(h, ref m) == 0;
+ }
+ public static bool SetSystemBackdrop(IntPtr h, int type) {
+  if (h == IntPtr.Zero) { return false; }
+  int v = type;
+  return DwmSetWindowAttribute(h, 38, ref v, 4) == 0;
+ }
+ // 亚克力的深浅由窗口的「沉浸式深色」标记决定，不设就默认按浅色画一层奶白，
+ // 深色主题下会得到一块发灰的板子；所以玻璃窗口必须显式设一次。
+ public static void SetDarkMode(IntPtr h, bool on) {
+  if (h == IntPtr.Zero) { return; }
+  int v = on ? 1 : 0;
+  DwmSetWindowAttribute(h, 20, ref v, 4);
+ }
+ public static void SetRoundCorners(IntPtr h) {
+  if (h == IntPtr.Zero) { return; }
+  int v = DWMWCP_ROUND;
+  DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, ref v, 4);
+ }
  }
 
 public class CacheSignal {
@@ -310,7 +373,15 @@ public class CacheSignal {
 $wbRef = [System.Windows.Threading.Dispatcher].Assembly.Location
 $fsRef = [System.IO.FileSystemWatcher].Assembly.Location
 $compRef = [System.ComponentModel.Component].Assembly.Location
-Add-Type -TypeDefinition $w32 -ReferencedAssemblies @($wbRef, $fsRef, $compRef)
+# 现场编译 C# 会把 Roslyn 的编译态留在进程里（实测 +43MB 私有内存、+65MB 工作集）。
+# 把编译结果按源码哈希缓存成 dll：首次仍编译一次，之后每次启动只 Add-Type -Path，内存回到基线；源码改了哈希变，自动重编。
+$w32Dll = Join-Path $StateDir ('DshIslandInterop-' + (([System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes($w32)) | ForEach-Object { $_.ToString('x2') }) -join '').Substring(0, 12) + '.dll')
+if (Test-Path -LiteralPath $w32Dll) { Add-Type -Path $w32Dll }
+else {
+  # -OutputAssembly 只落文件、不把类型加进当前会话（实测首次启动会 Unable to find type [W32]），所以编完必须再 -Path 一次。
+  Add-Type -TypeDefinition $w32 -ReferencedAssemblies @($wbRef, $fsRef, $compRef) -OutputAssembly $w32Dll
+  Add-Type -Path $w32Dll
+}
 try { [void][W32]::SetProcessDpiAwarenessContext([IntPtr](-4)) } catch { }
 
 $script:lastPath = ''
@@ -372,6 +443,7 @@ function New-IslandEmptySnapshot([string]$sessionId) {
     turnStartedAt = 0
     today = [pscustomobject]@{ turns = 0; toolCalls = 0; tokens = 0; wallMs = 0 }
     recentLines = @()
+    waiting = $null
   }
 }
 
@@ -405,6 +477,7 @@ function Get-Snapshot {
     turnStartedAt = 0
     today = [pscustomobject]@{ turns = 0; toolCalls = 0; tokens = 0; wallMs = 0 }
     recentLines = @()
+    waiting = $null
   }
   if ($rows.thinkingLog) {
     $tl = $rows.thinkingLog.val
@@ -476,6 +549,8 @@ function Get-Snapshot {
       }
     }
   }
+  $snap.waiting = Get-IslandWaitingState $rows.waiting
+  Set-IslandWaitingState $snap
   $snap.hasTask = ($snap.total -gt 0) -and ((-not $snap.idle) -or $snap.paused)
   if ($rows.sessionStats) {
     $st = $rows.sessionStats.val
@@ -746,25 +821,6 @@ function Set-IslandStatus([string]$text, [int]$holdMs = 1600) {
   try { $TaskText.Text = $text } catch { }
 }
 
-$script:cfgScale = 1.0
-$script:marketMtime = [long]0
-function Read-MarketSettings {
-  try {
-    $found = $null
-    foreach ($candidate in @($MarketSettings, $LegacyMarketSettings)) {
-      if ($candidate -and (Test-Path -LiteralPath $candidate)) { $found = $candidate; break }
-    }
-    if ($null -eq $found) { $script:cfgScale = 1.0; return }
-    $mtime = [long](Get-Item -LiteralPath $found).LastWriteTimeUtc.Ticks
-    if ($mtime -eq $script:marketMtime) { return }
-    $mc = Get-Content -LiteralPath $found -Raw -Encoding UTF8 | ConvertFrom-Json
-    # 固定位置需求：位置不再跟随市场设置，尺寸上限压到 1.0，整体略小。
-    if ($mc.scale) { $script:cfgScale = [Math]::Max(0.8, [Math]::Min(1.0, [double]$mc.scale)) }
-    $script:marketMtime = $mtime
-  } catch { }
-}
-Read-MarketSettings
-
 $xaml = @'
 <Window xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
  xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'
@@ -926,6 +982,14 @@ $xaml = @'
  </Grid>
 </Window>
 '@
+# 毛玻璃：分层窗口（AllowsTransparency=True）不参与 DWM 合成，拿不到模糊/亚克力，
+# 必须换成普通窗口 + CompositionTarget 透明 + DWM 亚克力；只能在建窗口前决定。
+$script:islandGlass = ([string]$script:islandSettings.backdrop -eq 'acrylic')
+if ($script:islandGlass) {
+  $xaml = $xaml.Replace("AllowsTransparency='True'", "AllowsTransparency='False'")
+  # 非分层窗口不允许 Background=Transparent（WPF 会直接抛异常），换成 null 由 CompositionTarget 负责透明。
+  $xaml = $xaml.Replace("Background='Transparent'", "Background='{x:Null}'")
+}
 
 $reader = New-Object System.Xml.XmlNodeReader ([xml]$xaml)
 $win = [Windows.Markup.XamlReader]::Load($reader)
@@ -972,7 +1036,7 @@ $SessionList = $win.FindName('SessionList')
 $BtnFollow = $win.FindName('BtnFollow')
 $InfoText = $win.FindName('InfoText')
 $TaskText = $HeaderRight
-$ScaleTf.ScaleX = $script:cfgScale; $ScaleTf.ScaleY = $script:cfgScale
+$ScaleTf.ScaleX = [double]$script:islandSettings.scale; $ScaleTf.ScaleY = [double]$script:islandSettings.scale
 
 $script:whaleData = ''
 try {
@@ -1004,6 +1068,11 @@ $script:appliedTransparent = $null
 function Apply-IslandSkin([bool]$transparent) {
   if ($null -ne $script:appliedTransparent -and $script:appliedTransparent -eq $transparent) { return }
   $script:appliedTransparent = $transparent
+  if ($script:islandGlass) {
+    # 亚克力模式：根底色只做一层很淡的叠加，质感和模糊来自 DWM，压太实就看不见玻璃。
+    if ($script:appliedLight) { Set-Brush $Root 'Background' '#4DF7F7FA' } else { Set-Brush $Root 'Background' '#4D0E0E14' }
+    return
+  }
   # 皮肤只负责根底色，必须跟当前主题一致，否则浅色下切换透明会把根刷回深色。
   if ($script:appliedLight) {
     if ($transparent) { Set-Brush $Root 'Background' '#F2F2F2E0' } else { Set-Brush $Root 'Background' '#FFF2F2F7' }
@@ -1222,22 +1291,61 @@ $script:hotkeyHwnd = [IntPtr]::Zero
 $script:hwndSource = $null
 $script:hotkeyHook = $null
 $script:activeHotkey = ''
+$script:hotkeySpec = ''
 $script:hotkeyNextTry = [long]0
 $script:hotkeyPollDown = $false
 $script:hotkeyPollCandidate = $null
 $script:testKeyState = $null
+# settings.json 的 hotkey 形如 "Ctrl+Alt+I"/"Ctrl+Shift+F9"/"F8"；解析失败返回 $null，回落内置候选。
+function ConvertTo-IslandHotkey([string]$text) {
+  if (-not $text) { return $null }
+  $tokens = @($text.Split('+') | ForEach-Object { $_.Trim().ToUpperInvariant() } | Where-Object { $_ })
+  if ($tokens.Count -lt 1) { return $null }
+  $mods = 0
+  $names = New-Object System.Collections.Generic.List[string]
+  for ($i = 0; $i -lt $tokens.Count - 1; $i++) {
+    switch ($tokens[$i]) {
+      'CTRL' { $mods = $mods -bor [W32]::MOD_CONTROL; $names.Add('Ctrl') }
+      'CONTROL' { $mods = $mods -bor [W32]::MOD_CONTROL; $names.Add('Ctrl') }
+      'ALT' { $mods = $mods -bor [W32]::MOD_ALT; $names.Add('Alt') }
+      'SHIFT' { $mods = $mods -bor [W32]::MOD_SHIFT; $names.Add('Shift') }
+      'WIN' { $mods = $mods -bor [W32]::MOD_WIN; $names.Add('Win') }
+      default { return $null }
+    }
+  }
+  if ($mods -eq 0) { return $null }   # 裸键太容易误触，不接受
+  $key = $tokens[$tokens.Count - 1]
+  $special = @{ 'SPACE' = 0x20; 'TAB' = 0x09; 'ENTER' = 0x0D; 'ESC' = 0x1B; 'INSERT' = 0x2D; 'DELETE' = 0x2E; 'HOME' = 0x24; 'END' = 0x23; 'PGUP' = 0x21; 'PGDN' = 0x22; 'UP' = 0x26; 'DOWN' = 0x28; 'LEFT' = 0x25; 'RIGHT' = 0x27 }
+  if ($special.ContainsKey($key)) { $vk = [int]$special[$key] }
+  elseif ($key -match '^F([1-9]|1[0-9]|2[0-4])$') { $vk = 0x70 + ([int]$Matches[1] - 1) }
+  elseif ($key -match '^[A-Z]$') { $vk = [int][char]$key }
+  elseif ($key -match '^[0-9]$') { $vk = 0x30 + [int]$key }
+  else { return $null }
+  return [pscustomobject]@{ name = ((@($names) + $key) -join '+'); mods = ($mods -bor [W32]::MOD_NOREPEAT); vk = $vk }
+}
+function Get-IslandHotkeyCandidates {
+  $list = New-Object System.Collections.Generic.List[object]
+  $custom = ConvertTo-IslandHotkey ([string]$script:islandSettings.hotkey)
+  if ($custom) { $list.Add($custom) }
+  foreach ($c in @(
+    [pscustomobject]@{ name = 'Ctrl+Alt+I'; mods = ([W32]::MOD_CONTROL -bor [W32]::MOD_ALT -bor [W32]::MOD_NOREPEAT); vk = 0x49 },
+    [pscustomobject]@{ name = 'Ctrl+Alt+Shift+I'; mods = ([W32]::MOD_CONTROL -bor [W32]::MOD_ALT -bor [W32]::MOD_SHIFT -bor [W32]::MOD_NOREPEAT); vk = 0x49 },
+    [pscustomobject]@{ name = 'Ctrl+Alt+Shift+U'; mods = ([W32]::MOD_CONTROL -bor [W32]::MOD_ALT -bor [W32]::MOD_SHIFT -bor [W32]::MOD_NOREPEAT); vk = 0x55 }
+  )) {
+    if (-not ($list | Where-Object { $_.vk -eq $c.vk -and ([int]$_.mods -band 0xF) -eq ([int]$c.mods -band 0xF) })) { $list.Add($c) }
+  }
+  return $list
+}
 function Stop-IslandHotkeyPoll {
   try { if ($script:hotkeyTimer) { $script:hotkeyTimer.Stop() } } catch { }
 }
 function Register-IslandHotkey([IntPtr]$h) {
   if ($script:hotkeyRegistered -or $h -eq [IntPtr]::Zero -or ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -lt $script:hotkeyNextTry)) { return }
   try {
-    $candidates = @(
-      [pscustomobject]@{ name = 'Ctrl+Alt+I'; mods = ([W32]::MOD_CONTROL -bor [W32]::MOD_ALT -bor [W32]::MOD_NOREPEAT); vk = 0x49 },
-      [pscustomobject]@{ name = 'Ctrl+Alt+Shift+I'; mods = ([W32]::MOD_CONTROL -bor [W32]::MOD_ALT -bor [W32]::MOD_SHIFT -bor [W32]::MOD_NOREPEAT); vk = 0x49 },
-      [pscustomobject]@{ name = 'Ctrl+Alt+Shift+U'; mods = ([W32]::MOD_CONTROL -bor [W32]::MOD_ALT -bor [W32]::MOD_SHIFT -bor [W32]::MOD_NOREPEAT); vk = 0x55 }
-    )
-    $script:hotkeyPollCandidate = $candidates[$candidates.Count - 1]
+    $candidates = @(Get-IslandHotkeyCandidates)
+    # 轮询回退只认一个组合：优先用配置/首选候选，冲突时也能按键生效。
+    $script:hotkeyPollCandidate = $candidates[0]
+    $script:hotkeySpec = [string]$script:islandSettings.hotkey
     $registered = $false
     $lastErr = 0
     foreach ($candidate in $candidates) {
@@ -1252,6 +1360,8 @@ function Register-IslandHotkey([IntPtr]$h) {
     if (-not $registered) {
       Write-IslandDebug ('hotkey: register failed lastErr=' + $lastErr)
       try { Set-IslandStatus '热键未注册（组合被占用）' } catch { }
+      # 设置里改过快捷键后重试仍失败时，注册路径已经把轮询定时器停掉了；必须重新起轮询，否则没任何热键可用。
+      try { $hotkeyTimer.Start() } catch { }
       $script:hotkeyNextTry = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 5000
       return
     }
@@ -1303,11 +1413,15 @@ function Test-IslandHotkeyPoll {
   if ($script:hotkeyRegistered) { $script:hotkeyPollDown = $false; return }
   $candidate = $script:hotkeyPollCandidate
   if ($null -eq $candidate) { return }
-  $ctrl = ((Get-IslandKeyState 0x11) -band 0x8001) -ne 0
-  $alt = ((Get-IslandKeyState 0x12) -band 0x8001) -ne 0
-  $shift = ((Get-IslandKeyState 0x10) -band 0x8001) -ne 0
+  # 按候选自己的修饰键判断，配置别的组合后轮询回退同样有效。
+  $modsWant = [int]$candidate.mods
+  $modsOk = $true
+  foreach ($m in @(@{ bit = [int][W32]::MOD_CONTROL; vk = 0x11 }, @{ bit = [int][W32]::MOD_ALT; vk = 0x12 }, @{ bit = [int][W32]::MOD_SHIFT; vk = 0x10 }, @{ bit = [int][W32]::MOD_WIN; vk = 0x5B })) {
+    $held = ((Get-IslandKeyState ([int]$m.vk)) -band 0x8001) -ne 0
+    if ($held -ne (($modsWant -band [int]$m.bit) -ne 0)) { $modsOk = $false; break }
+  }
   $key = ((Get-IslandKeyState ([int]$candidate.vk)) -band 0x8001) -ne 0
-  $down = $ctrl -and $alt -and $shift -and $key
+  $down = $modsOk -and $key
   if ($down -and -not $script:hotkeyPollDown) {
     Write-IslandDebug 'hotkey: poll toggle'
     try { Toggle-IslandClickThrough } catch { Write-IslandDebug ('hotkey poll toggle: ' + $_.Exception.Message) }
@@ -1355,7 +1469,7 @@ function Add-SessionRow($panel, $sess) {
   $lightMode = [bool]$script:appliedLight
   $btn.Background = (Get-Brush $(if ($sess.selected) { '#3340A0FF' } elseif ($lightMode) { if ($sess.active) { '#18000000' } else { '#0A000000' } } elseif ($sess.active) { '#18FFFFFF' } else { '#0DFFFFFF' }))
   $btn.Tag = [string]$sess.id
-  $btn.ToolTip = '点击固定此会话'
+  $btn.ToolTip = '点击固定此会话，并把 DSH 窗口切到前台'
   $g = New-Object System.Windows.Controls.Grid
   foreach ($w in @('Auto', '*', 'Auto')) {
     $c = New-Object System.Windows.Controls.ColumnDefinition
@@ -1391,6 +1505,8 @@ function Add-SessionRow($panel, $sess) {
       Set-IslandSelectionMode 'pinned' ([string]$sender.Tag)
       Reset-IslandRender
       try { Update-Island } catch { }
+      # 宿主没有「打开指定会话」的入口（导航归视图层），这里能做的就是把它带到前台。
+      try { [void](Activate-DshWindow) } catch { }
     } catch { }
   })
   [void]$panel.Children.Add($btn)
@@ -1507,6 +1623,11 @@ function Update-Island {
     if ($script:miHide -and ([string]$script:miHide.Header -ne $hideText)) { $script:miHide.Header = $hideText }
     if ($script:trayShow -and ([string]$script:trayShow.Text -ne $hideText)) { $script:trayShow.Text = $hideText }
   } catch { }
+  if ($script:hotkeySpec -ne [string]$cfg.hotkey) {
+    # 设置里的快捷键变了：先注销旧注册，紧跟的 retry 分支会按新组合重试（失败则回退内置候选）。
+    try { Unregister-IslandHotkey } catch { }
+    $script:hotkeySpec = [string]$cfg.hotkey
+  }
   if (-not $script:hotkeyRegistered -and ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge $script:hotkeyNextTry)) {
     try {
       $hHot = [System.Windows.Interop.WindowInteropHelper]::new($win).Handle
@@ -1538,14 +1659,12 @@ function Update-Island {
   if (-not $fsNow -and $script:fullscreenHidden) { Restore-IslandFromFullscreen }
   $s = Get-Snapshot
   if (-not $s) { $PrimaryText.Text = '(读不到会话)'; return }
-  if ($script:tick % 8 -eq 0) {
-    $oldScale = $script:cfgScale
-    Read-MarketSettings
-    if ($script:cfgScale -ne $oldScale) { $ScaleTf.ScaleX = $script:cfgScale; $ScaleTf.ScaleY = $script:cfgScale; Center-Soon }
-  }
+  # 尺寸归位到岛自己的设置（settings.json 的 scale）；改完立即生效，不必等第 8 个 tick。
+  $wantScale = [double]$cfg.scale
+  if ([Math]::Abs($ScaleTf.ScaleX - $wantScale) -gt 0.001) { $ScaleTf.ScaleX = $wantScale; $ScaleTf.ScaleY = $wantScale; Center-Soon }
   if ($env:DSH_ISLAND_NO_WATCH -ne '1') {
     try {
-      if ($s.idle -and -not $s.paused) { [CacheSignal]::Stop() }
+      if ($s.idle -and -not $s.paused -and -not $s.waiting.kind) { [CacheSignal]::Stop() }
       elseif ($script:lastPath) {
         $target = [System.IO.Path]::GetFileName($script:lastPath)
         if (-not [CacheSignal]::IsRunning()) { [CacheSignal]::Start($CacheDir, $target, $win.Dispatcher, [Action]{ Update-Island }) }
@@ -1586,6 +1705,12 @@ function Update-Island {
     $primary = '已暂停'
     $secondary = $(if ($s.task) { $s.task + ' · 已用 ' + $elapsed } else { '任务已暂停' })
     $right = '暂停'
+  } elseif ($s.waiting.kind) {
+    # 投影里已有信号表明它在等你：紧凑态直接显示诉求，别让时钟盖过去。
+    $uiColor = '#FFD60A'; $header = $s.waiting.text
+    $primary = $s.waiting.text
+    $secondary = $(if ($s.sessionTitle) { $s.sessionTitle } else { '需要你处理' })
+    $right = $(if ([int]$s.waiting.count -gt 1) { [string][int]$s.waiting.count } else { '' })
   } elseif ($s.idle) {
     $uiColor = '#64D2FF'; $header = '空闲'
     $primary = $clock
@@ -1630,6 +1755,7 @@ function Update-Island {
   # 状态提示（打断/暂停反馈）也要参与紧凑态签名：按钮点完岛会立刻收起，
   # 提示只有画在紧凑态的第二行才看得见。
   $compactSig += ('|' + $(if ($nowMs -lt $script:flashUntil) { [string]$script:flashText } else { '' }))
+  $compactSig += ('|' + $s.waiting.kind + '|' + [int]$s.waiting.count)
   $expandSig = ($s.task + '|' + $s.total + '|' + $s.done + '|' + $s.current + '|' + $s.today.turns + '|' + $s.today.toolCalls + '|' + $s.today.tokens + '|' + $s.today.wallMs + '|' + $s.contextPct + '|' + $s.contextText + '|' + $s.stepNow + '|' + $s.modelShort + '|' + $s.sessionTitle + '|' + $clock + '|' + $date + '|' + $paused + '|' + $hasTask + '|' + $sessionsSig)
   $compactChanged = ($compactSig -ne $script:lastCompactSig)
   $script:lastCompactSig = $compactSig
@@ -1671,7 +1797,7 @@ function Update-Island {
     try { $RingFg.StrokeDashArray = [Windows.Media.DoubleCollection]::Parse($av + ',' + $ringLen) } catch { }
   }
   if ($expandNeeds -or $rebuildLists) {
-    $HeaderRight.Text = $(if ($script:flashText -and $nowMs -lt $script:flashUntil) { $script:flashText } elseif ($s.idle) { 'DeepSeek Island' } else { $s.task })
+    $HeaderRight.Text = $(if ($script:flashText -and $nowMs -lt $script:flashUntil) { $script:flashText } elseif ($s.waiting.kind) { $s.waiting.text } elseif ($s.idle) { 'DeepSeek Island' } else { $s.task })
     $HeaderRight.Foreground = (Get-Brush (Get-IslandTextColor 'faint'))
     $SessionListWrap.Visibility = $(if (@($s.sessionList).Count -gt 1 -or $s.sessionPinned) { 'Visible' } else { 'Collapsed' })
     $BtnFollow.Visibility = $(if ($s.sessionPinned) { 'Visible' } else { 'Collapsed' })
@@ -2525,7 +2651,30 @@ if ($UiSmoke) {
     'UI_SMOKE_FAIL'; exit 1
   } catch { 'UI_SMOKE_ERROR ' + $_.Exception.Message; exit 1 }
 }
-if ($Smoke) { $snap2 = Get-Snapshot; $snap2 | ConvertTo-Json -Compress; exit }
+if ($Smoke) {
+  $snap2 = Get-Snapshot
+  if ($null -eq $snap2) { $snap2 = [pscustomobject]@{} }
+  # 附带设置解析结果，供 test-settings-keys.mjs 断言「尺寸/快捷键是否真被读到」。
+  $snap2 | Add-Member -NotePropertyName settings -NotePropertyValue ([pscustomobject]@{ scale = [double]$script:islandSettings.scale; hotkey = [string]$script:islandSettings.hotkey; hotkeyPlan = @((Get-IslandHotkeyCandidates) | ForEach-Object { $_.name }) }) -Force
+  $snap2 | ConvertTo-Json -Compress; exit
+}
+if ($script:islandGlass) {
+  try {
+    $hGlass = [System.Windows.Interop.WindowInteropHelper]::new($win).EnsureHandle()
+    $srcGlass = [System.Windows.Interop.HwndSource]::FromHwnd($hGlass)
+    # WPF 客户区默认不透明，必须设成全透明，DWM 的模糊才透得上来。
+    if ($srcGlass) { $srcGlass.CompositionTarget.BackgroundColor = [System.Windows.Media.Colors]::Transparent }
+    # 0xAABBGGRR 的十进制：0xB4202020 = 3022004256（0xB4 = 70% 不透明深色底，观感接近原先的 #B32A2A33）。
+    # 先把客户区变成玻璃，再挂 Win11 系统背景（亚克力）；不行再退回旧的 AccentPolicy。
+    [void][W32]::ExtendGlass($hGlass)
+    $glassLight = ($script:themeMode -eq 'light') -or ($script:themeMode -eq 'auto' -and (Get-SystemLightTheme))
+    [W32]::SetDarkMode($hGlass, (-not $glassLight))
+    $okGlass = [W32]::SetSystemBackdrop($hGlass, 3)
+    if (-not $okGlass) { $okGlass = [W32]::EnableAcrylic($hGlass, [uint32]3022004256) }
+    [W32]::SetRoundCorners($hGlass)
+    Write-IslandDebug ('glass: acrylic=' + $okGlass)
+  } catch { Write-IslandDebug ('glass: ' + $_.Exception.Message) }
+}
 $script:prevForeground = [W32]::GetForegroundWindow()
 Write-IslandDebug ('showdialog enter pid=' + $PID)
 try { [void]$win.ShowDialog() } catch { Write-IslandDebug ('showdialogError=' + $_.Exception.ToString()) } finally { Write-IslandDebug ('showdialog exit pid=' + $PID); try { $mutex.ReleaseMutex() } catch { } }
