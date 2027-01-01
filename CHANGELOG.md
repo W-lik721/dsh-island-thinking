@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- 岛内直接回答/确认：会话投影 `deepPtcCards` 里处于等待中的提问卡与动作卡（`question` / `task-ask` / `task-confirm` / `task-adjust` / `sleep-confirm` 及带回复按钮的卡）现在会在展开态渲染，可在岛上点选项并提交；动作卡只显示纯回复按钮（带 `run` 或 `{占位}` 的仍引导回 DSH），必答文字题提示去 DSH 填写。控制服务新增 `POST /card-act`，经 `/deep-ptc-card-act` 命令回填。
+
+### Changed
+
+- 陈旧清扫间隔 `STALE_SWEEP_MS` 60s → 600s：每次清扫都要起一个 pwsh 做 CIM 进程枚举（约 0.5s CPU），一天从约 1440 次降到 144 次。
+- `stopIsland()` 在 pidfile 有记录时直接按已知 pid 停，不再先起 pwsh 做全量进程发现。
+- CI 去掉对失败用例的无条件重试，失败就是失败。
+- README / README.en.md / island/README.md 补齐等待态与岛内回答、毛玻璃背景、尺寸与快捷键设置，性能数字更新为实测值。
+
+### Fixed
+
+- 等待态展开面板空白：只有 `waiting` 计数、没有可渲染卡片（userQuestions / inbox / actionCards）时，IdlePanel 与 ActivePanel 同时隐藏，展开态只剩空壳；现在改由「是否有等待卡」决定面板可见性。
+- 展开态头部提示残留：`Set-IslandStatus` 的 flash 过期后 `expandSig` 不含 flash 文案，旧文字一直挂在 HeaderRight；现在 flash 文案进 `expandSig`，到点自动回落。
+- `stopIsland()` 已知 pid 全死时不回退进程发现，只能等看门狗补杀；现在 `known.some(isPidAlive)` 为假就忘掉旧 pid 并走 `islandPids()`。
+- 多卡提示被覆盖：`Update-WaitPanel` 里「还有 N 张卡在等你」会被 text 题 / task-confirm 分支的提示冲掉；现在拼接显示。
+- 等待卡自带 `sessionId`：切换会话瞬间点按钮会用当前选中会话发 `/card-act`，导致「这张卡属于另一个对话」；现在按卡片渲染时的会话发送。
+- `phase=stopping` 的卡仍渲染可点按钮（宿主会回「卡片操作仍在进行」）；现在只显示「操作正在执行…」。
+- 全 optional 题空白提交被岛侧拦下（宿主 `readAnswers` 允许 `{}`）；现在仅在存在必答题时才拦。
+- 可选文字题渲染了「提交回答」却无输入框；现在提示「文字题请到 DSH 里填写」。
+- `task-confirm` 带 `requiresHostShutdown` 时仍显示「确认开始」（宿主会拒绝）；现在镜像宿主只提示去 DSH 改任务。
+- `act` 成功固定显示「已执行」，忽略宿主返回文案（如「已把选择发给模型」）；现在回显宿主文案。
+- 等待签名只含 `waiting.kind`：同一会话从「等确认」变成「等回答」以外的卡片变化（如新增一张 action 卡而 kind 不变）时不会重算展开面板，WaitPanel 与 ActivePanel 叠在一起；现在签名含卡片列表与 `phase`。
+
 ## [1.6.0] - 2027-01-01
 
 ### Added

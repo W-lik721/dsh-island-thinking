@@ -41,7 +41,8 @@ const START_COOLDOWN_MS = Math.max(0, Number(process.env.DSH_ISLAND_START_COOLDO
 const STOP_WAIT_MS = 5000;
 const MAX_BODY_BYTES = 16384;
 const PROJECTION_TIMEOUT_MS = Math.max(50, Number(process.env.DSH_ISLAND_PROJECTION_TIMEOUT_MS || 1500));
-const STALE_SWEEP_MS = Math.max(10000, Number(process.env.DSH_ISLAND_STALE_SWEEP_MS || 60000));
+// 陈旧清扫要现起一个 pwsh 做 CIM 枚举（实测约 0.5s CPU）；孤儿岛进程只在崩溃后才出现，10 分钟足够。
+const STALE_SWEEP_MS = Math.max(10000, Number(process.env.DSH_ISLAND_STALE_SWEEP_MS || 600000));
 const LISTEN_RETRY_MS = 1500;
 const DISCOVERY_TTL_MS = 20000;
 
@@ -409,8 +410,10 @@ async function stopIsland() {
   const pending = starting;
   if (pending) { try { await pending; } catch {} }
   const known = [...launchedPids];
-  if (known.length) await stopPids(known);
-  await stopPids(await islandPids());
+  if (known.some(isPidAlive)) await stopPids(known);
+  // pidfile 里有 pid 时不用再起 pwsh 做全量 CIM 发现：自己拉起的岛都记在 pidfile 里，
+  // 孤儿进程交给 watchdog 的陈旧清扫（10 分钟一次）。
+  else { if (known.length) forgetPids(known); await stopPids(await islandPids()); }
   runningCacheAt = 0;
   runningCacheValue = false;
 }
@@ -695,6 +698,64 @@ export async function taskControl(ctx, { sessionId, op, rev }) {
   }
 }
 
+// 等待态卡片：岛上直接回答/确认，走宿主同一条命令 /deep-ptc-card-act。
+// 只放行 answer 与 act：dismiss、unanswer 和 message 语义的伪回答都不从岛上发。
+// 不传 sessionId：宿主拿它和 session.id 比对，传裸 uuid 反而会被判成「另一条会话」。
+export async function cardAction(ctx, { sessionId, id, rev, action, answers, key }) {
+  if (!sessionId) return { ok: false, reason: 'no-session-id' };
+  if (!id) return { ok: false, reason: 'no-card-id' };
+  if (!Number.isSafeInteger(rev) || rev < 0) return { ok: false, reason: 'no-rev' };
+  if (action !== 'answer' && action !== 'act') return { ok: false, reason: 'bad-action' };
+  if (action === 'act' && (typeof key !== 'string' || !key)) return { ok: false, reason: 'no-key' };
+  const agents = resolveService(ctx, 'agents');
+  const commands = resolveService(ctx, 'commands');
+  if (!agents || typeof agents.get !== 'function') return { ok: false, reason: 'no-agents-service' };
+  if (!commands || typeof commands.execute !== 'function') return { ok: false, reason: 'no-commands-service' };
+  const agent = findAgent(agents, sessionId);
+  if (!agent) return { ok: false, reason: 'no-agent', text: '这条会话没有正在运行的 agent' };
+  const request = { id, rev, action, via: 'island' };
+  if (action === 'answer') request.answers = answers && typeof answers === 'object' ? answers : {};
+  else request.key = key;
+  try {
+    const out = await commands.execute(agent, '/deep-ptc-card-act ' + JSON.stringify(request), [], new AbortController().signal);
+    if (!out) return { ok: false, reason: 'no-command', text: '' };
+    const settled = out.result && typeof out.result === 'object' ? out.result : out;
+    const text = typeof settled.text === 'string' ? settled.text : '';
+    if (settled.kind === 'error') return { ok: false, reason: 'rejected', text };
+    return { ok: true, via: 'card-act', text };
+  } catch (error) {
+    return { ok: false, reason: String(error?.message ?? error) };
+  }
+}
+
+// 岛靠 projcache 文件的 mtime 感知等待卡，而宿主默认 writeIntervalMs=5000 才落盘：
+// 发卡后要等满 5 秒岛才展开，作答后卡片还要赖 5 秒才消失。
+// 卡片事件一出现就立刻 checkpoint 一次，把这 5 秒压到一次写盘（实测 ~300ms 岛就刷新）。
+const CARD_FLUSH_EVENTS = new Set([
+  'plugin:dsh-deep-ptc-mode/cards',
+  'plugin:dsh-deep-ptc-mode/project-proposal',
+  // 用户一开口，ledger 会把还开着的卡打断：状态变化挂在 user/message 上，没有单独的卡片事件。
+  'user/message',
+]);
+export function flushCardCheckpoint(ctx, session, event) {
+  if (!CARD_FLUSH_EVENTS.has(event?.type)) return false;
+  const cache = resolveService(ctx, 'sessionProjectionCache');
+  if (!cache || typeof cache.write !== 'function') return false;
+  // 监听器里投影状态可能还没折完：放到下一轮事件循环再写，读到的才是新状态。
+  setImmediate(() => {
+    try {
+      const pending = cache.write(session);
+      if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+    } catch {}
+  });
+  return true;
+}
+
+// POST /settings 之后的进程动作：backdrop 只在建窗口时读一次，改了必须重启岛进程才生效。
+export function settingsEffect(prev, next) {
+  return { stop: !next.enabled, restart: !!next.enabled && next.backdrop !== prev.backdrop };
+}
+
 export function apply(ctx) {
   const previousCleanup = globalThis.__dshIslandControlCleanup;
   const previousServer = globalThis.__dshIslandControlServer;
@@ -711,6 +772,7 @@ export function apply(ctx) {
   starting = null;
   startingGeneration = -1;
   let disposeThinking = null;
+  let offCardFlush = null;
   ensureSettings();
 
   const server = createServer(async (req, res) => {
@@ -735,10 +797,9 @@ export function apply(ctx) {
           send(req, res, 200, { settings: next });
           return;
         }
-        // backdrop 只在建窗口时读一次：改了必须重启进程才生效。
-        const backdropChanged = next.backdrop !== prev.backdrop;
-        if (next.enabled) { if (backdropChanged) await stopIsland(); await ensureStarted(gen); }
-        else await stopIsland();
+        const effect = settingsEffect(prev, next);
+        if (effect.stop) await stopIsland();
+        else { if (effect.restart) await stopIsland(); await ensureStarted(gen); }
         send(req, res, 200, await snapshot());
         return;
       }
@@ -764,6 +825,19 @@ export function apply(ctx) {
         send(req, res, result.ok ? 200 : 202, result);
         return;
       }
+      if (req.method === 'POST' && (url.pathname === '/card-act' || url.pathname === '/api/card-act')) {
+        const body = await readBody(req);
+        const result = await cardAction(ctx, {
+          sessionId: String(body?.sessionId || ''),
+          id: String(body?.id || ''),
+          rev: Number(body?.rev),
+          action: String(body?.action || ''),
+          answers: body?.answers,
+          key: body?.key === undefined ? undefined : String(body.key),
+        });
+        send(req, res, result.ok ? 200 : 202, result);
+        return;
+      }
       if (req.method === 'POST' && (url.pathname === '/abort' || url.pathname === '/api/abort')) {
         const body = await readBody(req);
         const result = await abortSession(ctx, String(body?.sessionId || ''));
@@ -784,6 +858,8 @@ export function apply(ctx) {
     stopWatchdog();
     if (listenRetryTimer) { clearTimeout(listenRetryTimer); listenRetryTimer = null; }
     try { if (typeof disposeThinking === 'function') disposeThinking(); } catch {}
+    try { if (typeof offCardFlush === 'function') offCardFlush(); } catch {}
+    offCardFlush = null;
     const close = closeServer(server);
     try { stopIslandSync(); } catch {}
     try { if (globalThis.__dshIslandControlServer === server) globalThis.__dshIslandControlServer = null; } catch {}
@@ -795,6 +871,12 @@ export function apply(ctx) {
   globalThis.__dshIslandControlCleanup = cleanup;
   ensureExitHandler();
   disposeThinking = registerThinkingProjection(ctx);
+  // 宿主 ctx 的监听器随 fiber 自动回收；这里留 disposer 是为了热重载时立刻摘掉旧的。
+  try {
+    offCardFlush = typeof ctx?.on === 'function'
+      ? ctx.on('session/event', (session, event) => { try { flushCardCheckpoint(ctx, session, event); } catch {} })
+      : null;
+  } catch { offCardFlush = null; }
 
   const activate = async () => {
     try {

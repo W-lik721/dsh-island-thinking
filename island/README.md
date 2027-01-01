@@ -13,7 +13,7 @@
 - 多会话活跃判定：`turnWork` 为真即活跃，不再因 30 秒无文件更新误判空闲；`openStep>0` 仍按 30 秒窗口。
 - 运行状态探测带 1.2 秒缓存与并发去重，watchdog 防重叠，单次 tick 不再多次派生 PowerShell。
 - 思考投影注册有 1.5 秒超时（`DSH_ISLAND_PROJECTION_TIMEOUT_MS` 可调），服务缺失只告警不阻塞；卸载时释放设置卡与插槽订阅。
-- 旧外部 `DshIsland.ps1` 每 60 秒清理一次（`DSH_ISLAND_STALE_SWEEP_MS`）；`/settings` 非法 JSON 返回 400，浏览器来源的写请求必须带 `X-Dsh-Island-Client: 1`，防止任意网页跨站修改设置。
+- 旧外部 `DshIsland.ps1` 每 10 分钟清理一次（`DSH_ISLAND_STALE_SWEEP_MS`）；`/settings` 非法 JSON 返回 400，浏览器来源的写请求必须带 `X-Dsh-Island-Client: 1`，防止任意网页跨站修改设置。
 
 ## 外观（v15）
 - **紧凑行**：左侧 28px 品牌鲸鱼 + 任务环/状态点，中间主文本（空闲=HH:mm；忙碌=当前旁白），副文本（空闲=日期；忙碌=任务 · 已用 m:ss），右侧百分比或用时。

@@ -106,6 +106,8 @@ $script:prefHandler = $null
 $script:sessionSwitchHandler = $null
 $script:ownPid = $PID
 $script:manualHidden = $false
+$script:waitCardKey = ''
+$script:autoExpandedWait = $false
 $script:restoreLeft = $null
 $script:restoreTop = $null
 $script:pulseActive = $false
@@ -393,6 +395,8 @@ $script:flashUntil = [long]0
 $script:lastCompactSig = ''
 $script:lastExpandRenderedSig = ''
 $script:lastListSig = ''
+$script:lastWaitSig = ''
+$script:waitSel = @{}
 
 function Find-NewestCache {
   return [W32]::FindNewestJson($CacheDir)
@@ -444,6 +448,7 @@ function New-IslandEmptySnapshot([string]$sessionId) {
     today = [pscustomobject]@{ turns = 0; toolCalls = 0; tokens = 0; wallMs = 0 }
     recentLines = @()
     waiting = $null
+    waitingCards = @()
   }
 }
 
@@ -478,6 +483,7 @@ function Get-Snapshot {
     today = [pscustomobject]@{ turns = 0; toolCalls = 0; tokens = 0; wallMs = 0 }
     recentLines = @()
     waiting = $null
+    waitingCards = @()
   }
   if ($rows.thinkingLog) {
     $tl = $rows.thinkingLog.val
@@ -550,6 +556,7 @@ function Get-Snapshot {
     }
   }
   $snap.waiting = Get-IslandWaitingState $rows.waiting
+  $snap.waitingCards = @($rows.waitingCards)
   Set-IslandWaitingState $snap
   $snap.hasTask = ($snap.total -gt 0) -and ((-not $snap.idle) -or $snap.paused)
   if ($rows.sessionStats) {
@@ -909,6 +916,12 @@ $xaml = @'
        </Grid>
        <StackPanel x:Name='SessionList' Margin='0,4,0,0'/>
       </StackPanel>
+      <StackPanel x:Name='WaitPanel' Visibility='Collapsed' Margin='0,12,0,0'>
+       <TextBlock x:Name='WaitTitle' Text='' FontSize='12.5' FontWeight='SemiBold' Foreground='#FFD60A' TextWrapping='Wrap' MaxHeight='36'/>
+       <TextBlock x:Name='WaitSub' Text='' FontSize='10.5' Foreground='#8E8E93' TextWrapping='Wrap' Margin='0,2,0,0' MaxHeight='32'/>
+       <StackPanel x:Name='WaitBody' Margin='0,8,0,0'/>
+       <TextBlock x:Name='WaitHint' Text='' FontSize='9.5' Foreground='#636366' Margin='0,2,0,0' TextWrapping='Wrap'/>
+      </StackPanel>
       <StackPanel x:Name='IdlePanel' Visibility='Collapsed'>
        <StackPanel Margin='0,16,0,0' HorizontalAlignment='Center'>
         <TextBlock x:Name='IdleClock' Text='--:--' FontSize='40' FontWeight='SemiBold' Foreground='#F5F5F7' HorizontalAlignment='Center'/>
@@ -1012,6 +1025,11 @@ $HeaderRight = $win.FindName('HeaderRight')
 $BtnCollapse = $win.FindName('BtnCollapse')
 $IdlePanel = $win.FindName('IdlePanel')
 $ActivePanel = $win.FindName('ActivePanel')
+$WaitPanel = $win.FindName('WaitPanel')
+$WaitTitle = $win.FindName('WaitTitle')
+$WaitSub = $win.FindName('WaitSub')
+$WaitBody = $win.FindName('WaitBody')
+$WaitHint = $win.FindName('WaitHint')
 $IdleClock = $win.FindName('IdleClock')
 $IdleDate = $win.FindName('IdleDate')
 $IdleTurns = $win.FindName('IdleTurns')
@@ -1512,6 +1530,195 @@ function Add-SessionRow($panel, $sess) {
   [void]$panel.Children.Add($btn)
 }
 
+function Get-IslandWaitSignature($s) {
+  $sig = ''
+  foreach ($c in @($s.waitingCards)) { $sig += ([string]$c.id + '#' + [string]$c.rev + ':' + [string]$c.kind + ':' + [string]$c.phase + ';') }
+  return $sig
+}
+
+function Get-IslandShortText([string]$t) {
+  if (-not $t) { return '' }
+  $i = $t.IndexOf(' / ')
+  if ($i -ge 0) { $t = $t.Substring($i + 3) }
+  if ($t.Length -gt 28) { $t = $t.Substring(0, 28) + '…' }
+  return $t
+}
+
+function Invoke-IslandCardAction($card, [string]$action, $answers, [string]$key) {
+  $port = [int]$env:DSH_ISLAND_CONTROL_PORT
+  if ($port -le 0 -or $port -gt 65535) { return @{ ok = $false; text = '控制服务未连接' } }
+  $s = Get-Snapshot
+  $sid = if ($card.sessionId) { [string]$card.sessionId } elseif ($s) { [string]$s.sessionId } else { '' }
+  $payload = @{ sessionId = $sid; id = [string]$card.id; rev = [long]$card.rev; action = $action }
+  if ($null -ne $answers) { $payload.answers = $answers }
+  if ($key) { $payload.key = $key }
+  try {
+    $body = $payload | ConvertTo-Json -Compress -Depth 6
+    $resp = Invoke-RestMethod -Uri ("http://127.0.0.1:$port/card-act") -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 10
+    return @{ ok = [bool]($resp -and $resp.ok); text = $(if ($resp -and $resp.text) { [string]$resp.text } else { '' }) }
+  } catch { return @{ ok = $false; text = $_.Exception.Message } }
+}
+
+function Send-IslandCardAnswer($card, $answers, [string]$okText) {
+  $r = Invoke-IslandCardAction $card 'answer' $answers ''
+  if ($r.ok) {
+    Set-IslandStatus $okText
+    # 这张卡的选中态已经用掉，清掉避免下次同名题误用。
+    $prefix = [string]$card.id + '|' + [string]$card.rev + '|'
+    foreach ($k in @($script:waitSel.Keys)) { if (([string]$k).StartsWith($prefix)) { $script:waitSel.Remove($k) } }
+    $script:lastWaitSig = ''
+    Schedule-IslandRefresh 600
+  } else { Set-IslandStatus (Get-IslandShortText ([string]$r.text)) }
+}
+
+function Send-IslandCardAct($card, [string]$key) {
+  $r = Invoke-IslandCardAction $card 'act' $null $key
+  if ($r.ok) { Set-IslandStatus $(if ($r.text) { Get-IslandShortText ([string]$r.text) } else { '已执行' }); $script:lastWaitSig = ''; Schedule-IslandRefresh 600 }
+  else { Set-IslandStatus (Get-IslandShortText ([string]$r.text)) }
+}
+
+function Submit-IslandWaitAnswer($card) {
+  $answers = @{}
+  foreach ($q in @($card.questions)) {
+    $key = ([string]$card.id + '|' + [string]$card.rev + '|' + [string]$q.id)
+    $raw = $script:waitSel[$key]
+    if ([string]$q.type -eq 'multi') {
+      $arr = @($raw | Where-Object { $_ })
+      if ($arr.Count -eq 0) { if ($q.optional) { continue }; Set-IslandStatus '请先选完所有问题'; return }
+      $answers[[string]$q.id] = [string[]]$arr
+    } else {
+      if (-not $raw) { if ($q.optional) { continue }; Set-IslandStatus '请先选完所有问题'; return }
+      $answers[[string]$q.id] = [string]$raw
+    }
+  }
+  if ($answers.Count -eq 0 -and @($card.questions | Where-Object { -not $_.optional }).Count -gt 0) { Set-IslandStatus '请先选完所有问题'; return }
+  Send-IslandCardAnswer $card $answers '已提交回答'
+}
+
+function Invoke-IslandWaitClick($tag) {
+  if (-not $tag -or -not $tag.card) { return }
+  $card = $tag.card
+  switch ([string]$tag.mode) {
+    'option' {
+      $key = ([string]$card.id + '|' + [string]$card.rev + '|' + [string]$tag.qid)
+      if ([string]$tag.qtype -eq 'multi') {
+        $cur = @()
+        $raw = $script:waitSel[$key]
+        if ($null -ne $raw) { $cur = @($raw | Where-Object { $_ }) }
+        if ($cur -contains [string]$tag.value) { $script:waitSel[$key] = @($cur | Where-Object { $_ -ne [string]$tag.value }) }
+        else { $script:waitSel[$key] = @($cur + [string]$tag.value) }
+      } elseif ([bool]$tag.auto) {
+        $script:waitSel[$key] = [string]$tag.value
+        Submit-IslandWaitAnswer $card
+        return
+      } else {
+        $script:waitSel[$key] = [string]$tag.value
+      }
+      $script:lastWaitSig = ''
+      try { Update-Island } catch { }
+    }
+    'submit' { Submit-IslandWaitAnswer $card }
+    'decision' { Send-IslandCardAnswer $card @{ decision = [string]$tag.value } '已确认' }
+    'act' { Send-IslandCardAct $card ([string]$tag.key) }
+  }
+}
+
+function New-IslandWaitButton([string]$label, [string]$kind, [object]$tag) {
+  $btn = New-Object System.Windows.Controls.Button
+  try { $btn.Style = $win.FindResource('PillBtn') } catch { }
+  $btn.Content = $label
+  $btn.FontSize = 10.5
+  $btn.Padding = '9,4'
+  $btn.Margin = '0,0,6,6'
+  $ac = Get-IslandActionColors $kind
+  $btn.Foreground = (Get-Brush $ac[0])
+  $btn.Background = (Get-Brush $ac[1])
+  $btn.Tag = $tag
+  $btn.Add_Click({
+    param($sender, $e)
+    try { Invoke-IslandWaitClick $sender.Tag } catch { try { Set-IslandStatus ('操作失败: ' + $_.Exception.Message) } catch { } }
+  })
+  return $btn
+}
+
+function Update-WaitPanel($s) {
+  $cards = @($s.waitingCards)
+  $WaitBody.Children.Clear()
+  $WaitHint.Text = ''
+  if ($cards.Count -eq 0) { $WaitPanel.Visibility = 'Collapsed'; return }
+  $WaitPanel.Visibility = 'Visible'
+  # 只保留当前卡片上的选中态：卡片换版或被处理后，旧选项不能残留。
+  $keep = @{}
+  foreach ($c in $cards) { $keep[([string]$c.id + '|' + [string]$c.rev)] = $true }
+  foreach ($k in @($script:waitSel.Keys)) {
+    $p = ([string]$k).Split('|')
+    if ($p.Count -ge 2 -and -not $keep.ContainsKey($p[0] + '|' + $p[1])) { $script:waitSel.Remove($k) }
+  }
+  $card = $cards[0]
+  $WaitTitle.Text = $(if ($card.title) { [string]$card.title } else { '等你处理' })
+  Set-Brush $WaitTitle 'Foreground' (Get-IslandStateColor '#FFD60A')
+  $WaitSub.Text = [string]$card.subtitle
+  $WaitSub.Visibility = $(if ($card.subtitle) { 'Visible' } else { 'Collapsed' })
+  $moreHint = $(if ($cards.Count -gt 1) { '还有 ' + ($cards.Count - 1) + ' 张卡在等你' } else { '' })
+  $WaitHint.Text = $moreHint
+  if ([string]$card.phase -eq 'stopping') { $WaitHint.Text = $(if ($moreHint) { $moreHint + ' · ' } else { '' }) + '操作正在执行…'; return }
+  if ($card.kind -eq 'question' -or $card.kind -eq 'task-ask') {
+    $qs = @($card.questions)
+    $hasText = $false
+    foreach ($q in $qs) {
+      if ($q.type -ne 'text') { continue }
+      $hasText = $true
+      if (-not $q.optional) { $WaitHint.Text = $(if ($moreHint) { $moreHint + ' · ' } else { '' }) + '这张卡要填文字，请到 DSH 里回答'; return }
+    }
+    $single = ($qs.Count -eq 1 -and $qs[0].type -eq 'single')
+    foreach ($q in $qs) {
+      if ($q.prompt) {
+        $tb = New-Object System.Windows.Controls.TextBlock
+        $tb.Text = [string]$q.prompt
+        $tb.FontSize = 10.5
+        $tb.Foreground = (Get-Brush (Get-IslandTextColor 'secondary'))
+        $tb.TextWrapping = 'Wrap'
+        $tb.Margin = '0,0,0,4'
+        [void]$WaitBody.Children.Add($tb)
+      }
+      if ($q.type -eq 'text') { continue }
+      $wrap = New-Object System.Windows.Controls.WrapPanel
+      $key = ([string]$card.id + '|' + [string]$card.rev + '|' + [string]$q.id)
+      $sel = $script:waitSel[$key]
+      foreach ($o in @($q.options)) {
+        $isSel = if ([string]$q.type -eq 'multi') { @($sel) -contains [string]$o.value } else { [string]$sel -eq [string]$o.value }
+        $b = New-IslandWaitButton ([string]$o.label) $(if ($isSel) { 'focus' } else { 'wait' }) @{ card = $card; mode = 'option'; qid = [string]$q.id; qtype = [string]$q.type; value = [string]$o.value; auto = $single }
+        [void]$wrap.Children.Add($b)
+      }
+      [void]$WaitBody.Children.Add($wrap)
+    }
+    if (-not $single) { [void]$WaitBody.Children.Add((New-IslandWaitButton '提交回答' 'focus' @{ card = $card; mode = 'submit' })) }
+    if ($hasText) { $WaitHint.Text = $(if ($moreHint) { $moreHint + ' · ' } else { '' }) + '文字题请到 DSH 里填写' }
+    return
+  }
+  if ($card.kind -eq 'task-confirm') {
+    if ($card.requiresHostShutdown) { $WaitHint.Text = $(if ($moreHint) { $moreHint + ' · ' } else { '' }) + '要改任务内容，请到 DSH 里操作'; return }
+    [void]$WaitBody.Children.Add((New-IslandWaitButton '确认开始' 'focus' @{ card = $card; mode = 'decision'; value = 'confirm' }))
+    $WaitHint.Text = $(if ($moreHint) { $moreHint + ' · ' } else { '' }) + '要改任务内容请到 DSH 里调整'
+    return
+  }
+  if ($card.kind -eq 'task-adjust') {
+    [void]$WaitBody.Children.Add((New-IslandWaitButton '应用修改' 'focus' @{ card = $card; mode = 'decision'; value = 'apply' }))
+    [void]$WaitBody.Children.Add((New-IslandWaitButton '拒绝' 'stop' @{ card = $card; mode = 'decision'; value = 'reject' }))
+    return
+  }
+  if ($card.kind -eq 'sleep-confirm') {
+    [void]$WaitBody.Children.Add((New-IslandWaitButton '开始' 'focus' @{ card = $card; mode = 'decision'; value = 'start' }))
+    return
+  }
+  $acts = @($card.actions)
+  if ($acts.Count -eq 0) { $WaitHint.Text = '这张卡的按钮要填值或执行命令，请到 DSH 里操作'; return }
+  foreach ($a in $acts) {
+    $label = if ($a.label) { [string]$a.label } else { [string]$a.id }
+    [void]$WaitBody.Children.Add((New-IslandWaitButton $label 'wait' @{ card = $card; mode = 'act'; key = [string]$a.id }))
+  }
+}
+
 function Set-ExpandVisibility([bool]$on) {
   try {
     $P = [System.Windows.UIElement]::OpacityProperty
@@ -1756,15 +1963,36 @@ function Update-Island {
   # 提示只有画在紧凑态的第二行才看得见。
   $compactSig += ('|' + $(if ($nowMs -lt $script:flashUntil) { [string]$script:flashText } else { '' }))
   $compactSig += ('|' + $s.waiting.kind + '|' + [int]$s.waiting.count)
-  $expandSig = ($s.task + '|' + $s.total + '|' + $s.done + '|' + $s.current + '|' + $s.today.turns + '|' + $s.today.toolCalls + '|' + $s.today.tokens + '|' + $s.today.wallMs + '|' + $s.contextPct + '|' + $s.contextText + '|' + $s.stepNow + '|' + $s.modelShort + '|' + $s.sessionTitle + '|' + $clock + '|' + $date + '|' + $paused + '|' + $hasTask + '|' + $sessionsSig)
+  $waitSig = Get-IslandWaitSignature $s
+  $expandSig = ($s.task + '|' + $s.total + '|' + $s.done + '|' + $s.current + '|' + $s.today.turns + '|' + $s.today.toolCalls + '|' + $s.today.tokens + '|' + $s.today.wallMs + '|' + $s.contextPct + '|' + $s.contextText + '|' + $s.stepNow + '|' + $s.modelShort + '|' + $s.sessionTitle + '|' + $clock + '|' + $date + '|' + $paused + '|' + $hasTask + '|' + $sessionsSig + '|' + $s.waiting.kind + '|' + $waitSig + '|' + $(if ($nowMs -lt $script:flashUntil) { [string]$script:flashText } else { '' }))
   $compactChanged = ($compactSig -ne $script:lastCompactSig)
   $script:lastCompactSig = $compactSig
+  # 新的等待卡出现时自动展开并固定；卡被回答/消失后只收回自己展开的那一次。
+  $waitCardKey = (@($s.waitingCards) | ForEach-Object { [string]$_.id + '#' + [string]$_.rev }) -join ';'
+  if ($waitCardKey -ne $script:waitCardKey) {
+    $script:waitCardKey = $waitCardKey
+    if ($waitCardKey -and -not $script:pinned -and -not $script:manualHidden -and -not $script:islandHidden) {
+      $script:pinned = $true
+      $script:autoExpandedWait = $true
+      try { $BtnCollapse.Visibility = 'Visible' } catch { }
+      try { $hover.Stop() } catch { }
+      Set-ExpandVisibility $true
+      $CompactRow.Visibility = 'Collapsed'
+      $script:lastExpandRenderedSig = ''
+      $script:lastWaitSig = ''
+      try { Center-Soon } catch { }
+    } elseif (-not $waitCardKey -and $script:autoExpandedWait) {
+      $script:autoExpandedWait = $false
+      Collapse-Island
+    }
+  }
   $expandVisible = ($Expand.Visibility -eq 'Visible') -or $script:pinned
   $expandNeeds = $expandVisible -and ($expandSig -ne $script:lastExpandRenderedSig)
   $rebuildLists = $expandVisible -and ($listSig -ne $script:lastListSig)
+  $waitNeeds = $expandVisible -and ($waitSig -ne $script:lastWaitSig)
   $flashActive = ($nowMs -lt $script:flashUntil) -and [bool]$script:flashText
   $secondaryShown = $(if ($flashActive) { [string]$script:flashText } else { $secondary })
-  if (-not $compactChanged -and -not $expandNeeds -and -not $rebuildLists) {
+  if (-not $compactChanged -and -not $expandNeeds -and -not $rebuildLists -and -not $waitNeeds) {
     if ($PrimaryText.Text -ne $primary) { $PrimaryText.Text = $primary }
     if ($SecondaryText.Text -ne $secondaryShown) { $SecondaryText.Text = $secondaryShown }
     if ($RightText.Text -ne $right) { $RightText.Text = $right }
@@ -1801,8 +2029,11 @@ function Update-Island {
     $HeaderRight.Foreground = (Get-Brush (Get-IslandTextColor 'faint'))
     $SessionListWrap.Visibility = $(if (@($s.sessionList).Count -gt 1 -or $s.sessionPinned) { 'Visible' } else { 'Collapsed' })
     $BtnFollow.Visibility = $(if ($s.sessionPinned) { 'Visible' } else { 'Collapsed' })
-    $IdlePanel.Visibility = $(if ($s.idle -and -not $paused) { 'Visible' } else { 'Collapsed' })
-    $ActivePanel.Visibility = $(if ($s.idle -and -not $paused) { 'Collapsed' } else { 'Visible' })
+    $waitingNow = [bool]$s.waiting.kind
+    # 有等待卡时用 WaitPanel 顶掉 ActivePanel；没有卡（userQuestions/inbox/actionCards）才沿用 ActivePanel 的等待态渲染。
+    $showWaitPanel = $waitingNow -and (@($s.waitingCards).Count -gt 0)
+    $IdlePanel.Visibility = $(if ($s.idle -and -not $paused -and -not $waitingNow) { 'Visible' } else { 'Collapsed' })
+    $ActivePanel.Visibility = $(if ($showWaitPanel -or ($s.idle -and -not $paused -and -not $waitingNow)) { 'Collapsed' } else { 'Visible' })
     $IdleClock.Text = $clock
     $IdleDate.Text = $date
     $IdleTurns.Text = [string]$s.today.turns
@@ -1833,11 +2064,16 @@ function Update-Island {
     else { $BtnPause.Content = '⏸ 暂停'; $ac = Get-IslandActionColors 'pause'; Set-Brush $BtnPause 'Foreground' $ac[0]; Set-Brush $BtnPause 'Background' $ac[1] }
     $script:lastExpandRenderedSig = $expandSig
   }
+  if ($waitNeeds) {
+    Update-WaitPanel $s
+    $script:lastWaitSig = $waitSig
+  }
 }
 
 $script:pinned = $false
 function Collapse-Island {
   $script:pinned = $false
+  $script:autoExpandedWait = $false
   try { $hover.Stop() } catch { }
   try { $BtnCollapse.Visibility = 'Collapsed' } catch { }
   Set-ExpandVisibility $false
@@ -1850,6 +2086,7 @@ function Reset-IslandRender {
   $script:lastCompactSig = ''
   $script:lastExpandRenderedSig = ''
   $script:lastListSig = ''
+  $script:lastWaitSig = ''
   # 暂停/手动刷新后不应把上一轮的完成状态带回来。
   $script:prevTaskActive = $false
   $script:prevTaskDone = 0
@@ -2363,6 +2600,7 @@ function Get-IslandActionColors([string]$kind) {
       'resume' { return @('#1B7F3A', '#2630D158') }
       'stop' { return @('#C4271F', '#1FFF3B30') }
       'focus' { return @('#0071E3', '#1F007AFF') }
+      'wait' { return @('#1C1C1E', '#14000000') }
       default { return @('#3C3C43', '#14000000') }
     }
   }
@@ -2371,6 +2609,7 @@ function Get-IslandActionColors([string]$kind) {
     'resume' { return @('#30D158', '#3330D158') }
     'stop' { return @('#FF8080', '#33FF6B6B') }
     'focus' { return @('#7FB8FF', '#3340A0FF') }
+    'wait' { return @('#F5F5F7', '#1FFFFFFF') }
     default { return @('#AEAEB2', '#1FFFFFFF') }
   }
 }

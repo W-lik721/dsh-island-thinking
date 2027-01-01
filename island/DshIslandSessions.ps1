@@ -217,9 +217,101 @@ function ConvertTo-IslandContextDays($element, [string]$OnlyKey = '') {
   return $days
 }
 
+function Get-IslandCardWaiting($rowsEl, [string]$sessionId = '') {
+  # Deep PTC 卡片账本里真正在等用户的卡：规则对齐宿主 interaction/card-lifecycle.mjs 的 waiting()。
+  # 只看每个 id 的最新 rev；phase 为 open/stopping 且没有 result、且这张卡本来就会等（非 card 或带按钮）才算。
+  $list = [System.Collections.Generic.List[object]]::new()
+  try {
+    $valEl = Get-IslandJsonProperty (Get-IslandJsonProperty $rowsEl 'deepPtcCards') 'val'
+    if ($null -eq $valEl) { return @() }
+    $versEl = Get-IslandJsonProperty $valEl 'versions'
+    if ($null -eq $versEl -or $versEl.ValueKind -ne [System.Text.Json.JsonValueKind]::Array) { return @() }
+    $side = Get-IslandJsonBool (Get-IslandJsonProperty $valEl 'side')
+    $delegated = Get-IslandJsonBool (Get-IslandJsonProperty $valEl 'delegated')
+    $own = Get-IslandJsonInt (Get-IslandJsonProperty $valEl 'own')
+    $latest = @{}
+    foreach ($v in $versEl.EnumerateArray()) {
+      $id = Get-IslandJsonString (Get-IslandJsonProperty $v 'id')
+      if (-not $id) { continue }
+      $rev = Get-IslandJsonInt (Get-IslandJsonProperty $v 'rev')
+      if (-not $latest.ContainsKey($id) -or $rev -gt $latest[$id].rev) {
+        $latest[$id] = [pscustomobject]@{ rev = $rev; el = $v }
+      }
+    }
+    $mainOnly = @('task-ask', 'task-confirm', 'task-adjust', 'sleep-confirm')
+    foreach ($entry in $latest.Values) {
+      $el = $entry.el
+      $kind = Get-IslandJsonString (Get-IslandJsonProperty $el 'kind')
+      if (-not $kind) { $kind = 'card' }
+      $posted = Get-IslandJsonInt (Get-IslandJsonProperty $el 'posted')
+      if (($side -or $delegated) -and -not ($posted -ge $own)) { continue }
+      if ($side -and ($mainOnly -contains $kind)) { continue }
+      $phase = Get-IslandJsonString (Get-IslandJsonProperty $el 'phase')
+      $hasResult = $null -ne (Get-IslandJsonProperty $el 'result')
+      $actionsEl = Get-IslandJsonProperty $el 'actions'
+      $actionCount = if ($actionsEl -and $actionsEl.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) { $actionsEl.GetArrayLength() } else { 0 }
+      $waits = ($kind -ne 'card') -or ($actionCount -gt 0)
+      $isWaiting = ($phase -eq 'stopping') -or (($phase -eq 'open') -and (-not $hasResult) -and $waits)
+      if (-not $isWaiting) { continue }
+
+      $questions = @()
+      $qEl = Get-IslandJsonProperty $el 'questions'
+      if ($qEl -and $qEl.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) {
+        foreach ($q in $qEl.EnumerateArray()) {
+          $opts = @()
+          $oEl = Get-IslandJsonProperty $q 'options'
+          if ($oEl -and $oEl.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) {
+            foreach ($o in $oEl.EnumerateArray()) {
+              $opts += [pscustomobject]@{
+                value = (Get-IslandJsonString (Get-IslandJsonProperty $o 'value'))
+                label = (Get-IslandJsonString (Get-IslandJsonProperty $o 'label'))
+              }
+            }
+          }
+          $questions += [pscustomobject]@{
+            id = (Get-IslandJsonString (Get-IslandJsonProperty $q 'id'))
+            prompt = (Get-IslandJsonString (Get-IslandJsonProperty $q 'prompt'))
+            type = (Get-IslandJsonString (Get-IslandJsonProperty $q 'type'))
+            optional = (Get-IslandJsonBool (Get-IslandJsonProperty $q 'optional'))
+            options = $opts
+          }
+        }
+      }
+
+      # 只有「纯回复」按钮能在岛上点：带 run 命令的会执行宿主机命令，带 {占位} 的要先填值，都不在岛上提供。
+      $actions = @()
+      if ($actionCount -gt 0) {
+        foreach ($a in $actionsEl.EnumerateArray()) {
+          if ($null -ne (Get-IslandJsonProperty $a 'run')) { continue }
+          $replyEl = Get-IslandJsonProperty $a 'reply'
+          $reply = if ($replyEl -and $replyEl.ValueKind -eq [System.Text.Json.JsonValueKind]::String) { [string]$replyEl.GetString() } else { '' }
+          if ($reply -match '\{[A-Za-z0-9_]+\}') { continue }
+          $actions += [pscustomobject]@{
+            id = (Get-IslandJsonString (Get-IslandJsonProperty $a 'id'))
+            label = (Get-IslandJsonString (Get-IslandJsonProperty $a 'label'))
+          }
+        }
+      }
+
+      $list.Add([pscustomobject]@{
+        id = (Get-IslandJsonString (Get-IslandJsonProperty $el 'id'))
+        rev = [long]$entry.rev
+        sessionId = $sessionId
+        kind = $kind
+        title = (Get-IslandJsonString (Get-IslandJsonProperty $el 'title'))
+        subtitle = (Get-IslandJsonString (Get-IslandJsonProperty $el 'subtitle'))
+        phase = $phase
+        requiresHostShutdown = (Get-IslandJsonBool (Get-IslandJsonProperty $el 'requiresHostShutdown'))
+        questions = $questions
+        actions = $actions
+      })
+    }
+    return @($list | Sort-Object -Property rev)
+  } catch { return @() }
+}
 function Read-IslandSessionRows([string]$path) {
   # 只数「等你处理」的条目数，不构造明细：岛上只需要知道有没有、有几个。
-  function Get-IslandWaitingCounts($rowsEl) {
+  function Get-IslandWaitingCounts($rowsEl, $waitCards) {
     $questions = 0
     $inbox = 0
     $cards = 0
@@ -242,6 +334,9 @@ function Read-IslandSessionRows([string]$path) {
       $psEl = Get-IslandJsonProperty (Get-IslandJsonProperty (Get-IslandJsonProperty $rowsEl 'actionCards') 'val') 'pendingStatus'
       if ($null -ne $psEl -and $psEl.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) { $cards = @($psEl.EnumerateObject()).Count }
     } catch { }
+    foreach ($wc in @($waitCards)) {
+      if ($wc.kind -eq 'question' -or $wc.kind -eq 'task-ask') { $questions++ } else { $cards++ }
+    }
     return [pscustomobject]@{ questions = $questions; inbox = $inbox; cards = $cards }
   }
 
@@ -316,6 +411,7 @@ function Read-IslandSessionRows([string]$path) {
     $caValEl = Get-IslandJsonProperty $caEl 'val'
     $todayKey = (Get-Date).ToString('yyyy-MM-dd')
     $ca = if ($null -ne $caValEl) { [pscustomobject]@{ days = (ConvertTo-IslandContextDays (Get-IslandJsonProperty $caValEl 'days') $todayKey) } } else { $null }
+    $waitCards = @(Get-IslandCardWaiting $rowsEl (Get-IslandSessionId $path))
 
     return [pscustomobject]@{
       thinkingLog = [pscustomobject]@{ val = $tl }
@@ -327,7 +423,8 @@ function Read-IslandSessionRows([string]$path) {
       titleSnapshot = [pscustomobject]@{ val = [pscustomobject]@{ title = (Get-IslandJsonString (Get-IslandJsonProperty (Get-IslandJsonProperty (Get-IslandJsonProperty $rowsEl 'titleSnapshot') 'val') 'title')) } }
       sessionListMetadata = [pscustomobject]@{ val = [pscustomobject]@{ lastPromptAt = (Get-IslandJsonDouble (Get-IslandJsonProperty (Get-IslandJsonProperty (Get-IslandJsonProperty $rowsEl 'sessionListMetadata') 'val') 'lastPromptAt')) } }
       contextActivity = [pscustomobject]@{ val = $ca }
-      waiting = (Get-IslandWaitingCounts $rowsEl)
+      waiting = (Get-IslandWaitingCounts $rowsEl $waitCards)
+      waitingCards = $waitCards
     }
   } catch {
     return $null

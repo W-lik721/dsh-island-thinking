@@ -25,13 +25,7 @@ jobs:
           failed=""
           for f in test-*.mjs; do
             echo "== $f =="
-            ok=0
-            for i in 1 2; do
-              if node "$f"; then ok=1; break; fi
-              echo "retry $i for $f"
-              sleep 2
-            done
-            if [ "$ok" = "1" ]; then echo "PASS $f"; else echo "FAIL $f"; failed="$failed $f"; fi
+            if node "$f"; then echo "PASS $f"; else echo "FAIL $f"; failed="$failed $f"; fi
           done
           echo "FAILED_LIST:$failed"
           if [ -n "$failed" ]; then exit 1; fi

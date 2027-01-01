@@ -11,7 +11,9 @@ A Windows always-on-top desktop "dynamic island" plugin that surfaces a DeepSeek
 - **Settings**: control the island from the DSH Web settings page (Settings → Island), shared with the desktop window.
 - **States (three states)**: idle, executing code, and executing tools are distinguished by state color and label; task progress is computed from the DSH task-card projection (goal / acceptance items).
 - **Today's statistics**: sessions, tool calls and active time for the current day.
+- **Waiting state and in-island answers**: when the session has a pending question, a pending action card or inbox work, the capsule turns amber and reads 等你回答 / 等你确认 / 有待处理. The expanded panel lists Deep PTC waiting cards directly — single-choice cards submit on click, multi-select cards submit with the 提交回答 button, confirm cards can be confirmed or rejected without switching back to DSH. Cards that need free text tell you to answer in DSH.
 - **Interaction**: pause/resume, interrupt the current generation, jump back to the DSH window; Esc collapses the expanded state and Tab focus is outlined on buttons.
+- **Acrylic backdrop**: `backdrop: "acrylic"` switches the window to a non-layered DWM acrylic surface (`DwmExtendFrameIntoClientArea` + system backdrop type, following light/dark theme). Defaults to `solid`; toggling restarts the island process.
 - **Drag and position memory**: drag the island to move it; the position is stored in settings and restored on restart, clamped back into the visible area when displays or DPI change, and reset to top-center from the menu.
 - **Tray icon**: a status dot in the system tray (idle green / running purple / paused yellow); left click toggles the island, right click opens a menu with show/hide, expand/collapse, click-through, theme, reset position, open Harness and exit.
 - **Completion pulse**: the status dot pulses green for 3 seconds when a task completes; can be disabled in settings.
@@ -19,8 +21,8 @@ A Windows always-on-top desktop "dynamic island" plugin that surfaces a DeepSeek
 
 ### Performance
 
-- Idle CPU: about 0.2% across all cores.
-- Memory: about 226 MB.
+- Idle CPU: about 0.05% of one core while hidden.
+- Memory: about 222 MB working set / 105 MB private (most of the working set is shared NVIDIA driver pages).
 
 ## Requirements
 
@@ -55,6 +57,9 @@ The bundle registration lives in [`cordis.patch.yml`](cordis.patch.yml):
 | `transparent` | `true` | Semi-transparent backplate (`#B32A2A33`) instead of the opaque dark one. |
 | `clickThrough` | `false` | Mouse click-through: let clicks pass through the island to the windows behind it. |
 | `completionPulse` | `true` | Pulse the status dot for 3 seconds when a task completes. |
+| `scale` | `1.0` | Island size, clamped to 0.8–1.0. |
+| `hotkey` | `""` | Click-through toggle hotkey such as `Ctrl+Alt+I`; empty picks the first free built-in candidate. |
+| `backdrop` | `"solid"` | `solid` or `acrylic` (DWM acrylic; changing it restarts the island process). |
 
 ## State colors
 

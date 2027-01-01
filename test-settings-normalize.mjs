@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
+import { settingsEffect } from './index.js';
 
 const source = path.dirname(fileURLToPath(import.meta.url));
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-island-settings-'));
@@ -58,6 +59,11 @@ try {
   checks.backdropPersisted = api.readSettings().backdrop === 'acrylic';
   api.writeSettings({ ...api.readSettings(), backdrop: 'blur' });
   checks.backdropInvalidKeeps = api.readSettings().backdrop === 'acrylic';
+  // backdrop 改了且岛在启用态 → 必须重启进程；其余组合不重启。
+  const base = { enabled: true, backdrop: 'solid' };
+  checks.backdropRestarts = JSON.stringify(settingsEffect(base, { enabled: true, backdrop: 'acrylic' })) === JSON.stringify({ stop: false, restart: true });
+  checks.backdropSameNoRestart = JSON.stringify(settingsEffect(base, { enabled: true, backdrop: 'solid' })) === JSON.stringify({ stop: false, restart: false });
+  checks.disableStops = JSON.stringify(settingsEffect(base, { enabled: false, backdrop: 'acrylic' })) === JSON.stringify({ stop: true, restart: false });
   console.log(JSON.stringify({ checks, all: Object.values(checks).every(Boolean) }, null, 2));
   exitCode = Object.values(checks).every(Boolean) ? 0 : 1;
 } finally {
