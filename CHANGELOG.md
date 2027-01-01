@@ -36,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 多张卡同时等待时只看得到第一张，其余只有一行「还有 N 张卡在等你」；现在先给一条卡片选择行，点哪张就切到哪张。
 - 主题切换后等待面板不重绘：`Apply-IslandTheme` 清了紧凑/展开/列表三个签名，唯独没清 `lastWaitSig`，而等待卡签名不含任何颜色输入，于是深色→浅色后副标题、提示、行文字、按钮全部沿用旧主题配色（浅色压浅底）。
 - 浅色主题下副标题/提示读不清：`faint` 取 `#8E8E93`，对浅底 `#F2F2F7` 仅 2.92:1；`WaitSub` / `WaitHint` 的 Foreground 又写死在 XAML 里从不重刷。现在浅色 `faint` 抬到 `#6C6C70`（4.69:1），深色 `#636366`（3.28:1）抬到 `#8E8E93`（6.02:1），并把两个控件纳入主题刷色。
+- 关掉 DSH 窗口后点岛上「打开 Harness」窗口出来了却点不动、打不了字，只能任务栏关掉重开：DSH 的关闭是 Electron `window.hide()`（收进托盘），而 `Activate-DshWindow` 只做 Win32 `ShowWindow` / `SetForegroundWindow`，Chromium 侧仍认为窗口不可见、不可聚焦，所有键鼠输入被丢弃。现在先 Win32 抢前台破掉前台锁，再清掉 `ELECTRON_RUN_AS_NODE` 拉一次 `dsh://open`（等价官方 `focusPrimaryWindow()` 的 restore → show → focus），两步缺一不可；`Get-DshHwnd` 增加隐藏窗口兜底查找（`hide()` 后主窗 `IsWindowVisible=false`，原来的按标题只认可见窗口，进程重启后就定位不到）。
 
 ## [1.6.0] - 2027-01-01
 

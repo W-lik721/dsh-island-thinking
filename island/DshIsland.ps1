@@ -250,6 +250,20 @@ public class W32 {
   }, IntPtr.Zero);
   return found;
  }
+ // 关窗到托盘后 main.js 走 Electron window.hide()：窗口 IsWindowVisible=false，
+ // FindByTitle 只认可见窗口会直接漏掉，结果 Activate-DshWindow 什么都拉不起来。
+ public static IntPtr FindByTitleIncludingHidden(string part) {
+  IntPtr found = IntPtr.Zero;
+  EnumWindows(delegate(IntPtr h, IntPtr p) {
+   var sb = new StringBuilder(256); GetWindowText(h, sb, 256);
+   if (!sb.ToString().Contains(part)) { return true; }
+   // 用 Chromium 窗口类名排除同名的非主窗口，避免再引 System.Diagnostics（Add-Type 未引用该程序集）。
+   var cn = new StringBuilder(256); GetClassName(h, cn, 256);
+   if (cn.ToString() == "Chrome_WidgetWin_1") { found = h; return false; }
+   return true;
+  }, IntPtr.Zero);
+  return found;
+ }
   public static void Click(int x, int y) {
    SetCursorPos(x, y);
    Sleep(60);
@@ -610,7 +624,10 @@ $script:dshHwndTitle = ''
 function Get-DshHwnd {
   $title = if ($env:DSH_ISLAND_DSH_TITLE) { $env:DSH_ISLAND_DSH_TITLE } else { 'DeepSeek Harness' }
   if ($script:dshHwnd -ne [IntPtr]::Zero -and $script:dshHwndTitle -eq $title -and [W32]::IsWindow($script:dshHwnd)) { return $script:dshHwnd }
+  # 先找可见窗口；关窗到托盘后主窗被 Electron hide()，必须再连隐藏窗口一起找，
+  # 否则缓存失效（进程重启）后就永远定位不到 DSH。
   $h = [W32]::FindByTitle($title)
+  if ($h -eq [IntPtr]::Zero) { $h = [W32]::FindByTitleIncludingHidden($title) }
   if ($h -ne [IntPtr]::Zero) { $script:dshHwnd = $h; $script:dshHwndTitle = $title }
   else { $script:dshHwnd = [IntPtr]::Zero }
   return $h
@@ -639,6 +656,17 @@ function Test-DshInForeground([IntPtr]$h = [IntPtr]::Zero) {
   } catch { return $false }
 }
 
+$script:dshExePath = ''
+function Get-DshExePath {
+  # 走 dsh://open 需要 DSH 的 exe 绝对路径；按进程取主模块，避免读注册表。
+  if ($script:dshExePath -and (Test-Path -LiteralPath $script:dshExePath)) { return $script:dshExePath }
+  try {
+    $p = Get-Process -Name 'DeepSeek Harness' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($p -and $p.Path) { $script:dshExePath = [string]$p.Path }
+  } catch { }
+  return $script:dshExePath
+}
+
 function Activate-DshWindow {
   $h = Get-DshHwnd
   if ($h -eq [IntPtr]::Zero) {
@@ -652,12 +680,28 @@ function Activate-DshWindow {
     if ([W32]::IsIconic($h)) { [void][W32]::ShowWindow($h, 9) }
     else { [void][W32]::ShowWindow($h, 5) }
   } catch { }
+  # 关窗到托盘是 Electron 的 window.hide()：只做 Win32 ShowWindow 的话，OS 层窗口恢复了，
+  # 但 Chromium 内部仍认为窗口不可见，所有键鼠输入都会被丢弃，就是用户说的点不动。
+  # 正解是先抢 Win32 前台破掉前台锁，再让 Electron 自己 show 和 focus，两步缺一不可。
   try {
     [W32]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
     try { [void][W32]::SetForegroundWindow($h) } finally { [W32]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero) }
     [void][W32]::BringWindowToTop($h)
     [void][W32]::SetWindowPos($h, [IntPtr]::Zero, 0, 0, 0, 0, 0x0001 -bor 0x0002 -bor 0x0040)
   } catch { }
+  try {
+    $exe = Get-DshExePath
+    if ($exe) {
+      $psi = New-Object System.Diagnostics.ProcessStartInfo
+      $psi.FileName = $exe
+      $psi.Arguments = 'dsh://open'
+      $psi.UseShellExecute = $false
+      # 宿主环境常带 ELECTRON_RUN_AS_NODE=1，不清掉 DSH.exe 会当 node 去跑 dsh://open 并报错。
+      [void]$psi.EnvironmentVariables.Remove('ELECTRON_RUN_AS_NODE')
+      try { $psi.Environment.Remove('ELECTRON_RUN_AS_NODE') } catch { }
+      [void][System.Diagnostics.Process]::Start($psi)
+    }
+  } catch { Write-IslandDebug ('activate dsh open failed: ' + $_.Exception.Message) }
   if ([W32]::GetForegroundWindow() -ne $h) {
     try {
       $procId = [uint32]0

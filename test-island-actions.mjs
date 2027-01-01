@@ -107,6 +107,38 @@ const checks = {
     const block = s >= 0 && e > s ? code.slice(s, e) : '';
     return block.includes('$script:miHide.Header = $hideText') && block.includes('$script:trayShow.Text = $hideText');
   })(),
+  // 关窗到托盘是 Electron 的 window.hide()，纯 Win32 ShowWindow 只恢复 OS 层窗口、Chromium 侧仍不可见，
+  // 所有键盘鼠标输入会被丢弃（用户报的「点不动」）。必须再让 Electron 自己 show+focus。
+  activateRevivesHiddenWindow: (() => {
+    const s = code.indexOf('function Activate-DshWindow');
+    const e = code.indexOf('\nfunction ', s + 10);
+    const block = s >= 0 && e > s ? code.slice(s, e) : '';
+    return block.includes('Get-DshExePath') && block.includes('dsh://open')
+      && block.includes('ProcessStartInfo') && block.includes('Process]::Start');
+  })(),
+  // 宿主环境里常带 ELECTRON_RUN_AS_NODE=1，不清掉 DSH.exe 会把 dsh://open 当成 node 脚本解析并报错。
+  activateStripsElectronRunAsNode: (() => {
+    const s = code.indexOf('function Activate-DshWindow');
+    const e = code.indexOf('\nfunction ', s + 10);
+    const block = s >= 0 && e > s ? code.slice(s, e) : '';
+    return block.includes("Remove('ELECTRON_RUN_AS_NODE')");
+  })(),
+  // 前台锁必须先破：Win32 抢前台要发生在拉起 dsh://open 之前，否则 Electron 的 focus() 拿不到系统前台。
+  activateForegroundBeforeRevive: (() => {
+    const s = code.indexOf('function Activate-DshWindow');
+    const e = code.indexOf('\nfunction ', s + 10);
+    const block = s >= 0 && e > s ? code.slice(s, e) : '';
+    const fg = block.indexOf('SetForegroundWindow');
+    const revive = block.indexOf('Process]::Start');
+    return fg >= 0 && revive > fg;
+  })(),
+  // hide() 之后主窗 IsWindowVisible=false，原先的 FindByTitle 只认可见窗口，进程重启后就再也找不到 DSH。
+  findHiddenDshWindow: (() => {
+    const s = code.indexOf('function Get-DshHwnd');
+    const e = code.indexOf('\nfunction ', s + 10);
+    const block = s >= 0 && e > s ? code.slice(s, e) : '';
+    return code.includes('FindByTitleIncludingHidden') && block.includes('FindByTitleIncludingHidden');
+  })(),
 };
 checks.all = Object.values(checks).every(Boolean);
 console.log(JSON.stringify(checks, null, 2));
